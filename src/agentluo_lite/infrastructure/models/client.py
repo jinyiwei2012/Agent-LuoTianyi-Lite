@@ -18,6 +18,7 @@ from PIL import Image
 
 from agentluo_lite.infrastructure.models.config import PURPOSES, Endpoint, ModelConfigService
 from agentluo_lite.infrastructure.redaction import redact
+from agentluo_lite.infrastructure.tts_timing import TtsTiming
 
 log = logging.getLogger(__name__)
 
@@ -247,12 +248,14 @@ class ModelClient:
         *,
         timeout: float = 120.0,
         retries: int = 0,
+        timing: TtsTiming | None = None,
     ) -> dict[str, Any]:
         last_exc: Exception | None = None
         for attempt in range(retries + 1):
             try:
                 response = await self.http.post(
-                    url, json=payload, headers=self._headers(ep), timeout=timeout
+                    url, json=payload, headers=self._headers(ep), timeout=timeout,
+                    extensions={"trace": timing.trace_http} if timing else None,
                 )
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
@@ -501,26 +504,30 @@ class ModelClient:
         rate: float = 1.0,
         timeout: float = 300.0,
         endpoint: Endpoint | None = None,
+        timing: TtsTiming | None = None,
     ) -> bytes:
+        timing = timing or TtsTiming()
         ep = self._resolve_endpoint("tts", endpoint)
         if not text.strip():
             raise ModelError("TTS 文本为空")
         if not reference_audio:
             raise ModelError("缺少参考音频")
-        encoded = base64.b64encode(reference_audio).decode("ascii")
-        data_uri = f"data:{reference_mime};base64,{encoded}"
-        payload = {
-            "model": ep.model,
-            "input": {
-                "text_prompt": f"@voice1 说：“{text.strip()}”",
-                "references": [{"audio_data": data_uri}],
-                "format": output_format,
-                "sample_rate": int(sample_rate),
-                "channels": int(channels),
-                "rate": float(rate),
-            },
-        }
-        data = await self._request_json(ep, ep.base_url, payload, timeout=timeout)
+        with timing.measure("encode"):
+            encoded = base64.b64encode(reference_audio).decode("ascii")
+            data_uri = f"data:{reference_mime};base64,{encoded}"
+            payload = {
+                "model": ep.model,
+                "input": {
+                    "text_prompt": f"@voice1 说：“{text.strip()}”",
+                    "references": [{"audio_data": data_uri}],
+                    "format": output_format,
+                    "sample_rate": int(sample_rate),
+                    "channels": int(channels),
+                    "rate": float(rate),
+                },
+            }
+        with timing.measure("request"):
+            data = await self._request_json(ep, ep.base_url, payload, timeout=timeout, timing=timing)
         output = data.get("output") or {}
         audio = output.get("audio") or {}
         if output.get("finish_reason") not in (None, "stop"):
@@ -532,11 +539,13 @@ class ModelClient:
             parsed = urlparse(url)
             if parsed.scheme == "http" and parsed.netloc == "dashscope-result-bj.oss-cn-beijing.aliyuncs.com":
                 url = "https:" + url[len("http:"):]
-            content = await self._download_audio(url)
+            with timing.measure("download"):
+                content = await self._download_audio(url)
             content_type = "audio/*"
         elif raw_b64:
             try:
-                content = base64.b64decode(raw_b64)
+                with timing.measure("inline_decode"):
+                    content = base64.b64decode(raw_b64)
             except Exception as exc:  # noqa: BLE001
                 raise ModelError("TTS 返回的音频数据无法解码") from exc
             content_type = ""

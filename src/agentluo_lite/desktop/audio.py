@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
@@ -150,6 +151,18 @@ class AudioController(QObject):
             return
         samples = np.frombuffer(buffer.constData(), dtype=np.float32, count=buffer.frameCount())
         rms = float(np.sqrt(np.mean(samples * samples)))
+        timing = self._current.get("event", {}).get("tts_timing")
+        if timing and not self._current.get("signal_seen"):
+            now = time.perf_counter()
+            first_buffer = not self._current.get("buffer_seen")
+            if first_buffer:
+                self._current["buffer_seen"] = True
+                log.info("tts.timing id=%s stage=first_buffer from_dispatch_ms=%.2f elapsed_ms=%.2f",
+                         timing["id"], (now - timing["issued"]) * 1000, (now - timing["origin"]) * 1000)
+            if rms > 0.003:
+                self._current["signal_seen"] = True
+                log.info("tts.timing id=%s stage=first_signal from_dispatch_ms=%.2f elapsed_ms=%.2f",
+                         timing["id"], (now - timing["issued"]) * 1000, (now - timing["origin"]) * 1000)
         # 略去底噪，按随包人声的均方根振幅映射到闭嘴至全开。
         self.mouth_level.emit(min(1.0, max(0.0, (rms - 0.003) * 10.0)))
 
