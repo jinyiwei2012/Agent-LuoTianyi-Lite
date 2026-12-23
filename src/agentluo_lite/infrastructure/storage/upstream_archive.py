@@ -401,7 +401,6 @@ def _inspect_dynamics(
 def _inspect_memory_objects(
     rows: list[dict[str, Any]],
     owner: str,
-    round_ids: set[str],
     posts: dict[str, dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
     objects: dict[str, dict[str, Any]] = {}
@@ -426,9 +425,8 @@ def _inspect_memory_objects(
             raise ArchiveError("归档不能写入公共歌曲资料")
         if obj.get("occurred_at") is not None:
             _time(obj.get("occurred_at"), "memory_objects.occurred_at")
-        if obj.get("kind") == "chat_round" or ns == "chat_round":
-            if obj.get("source_record_id") not in round_ids:
-                raise ArchiveError("记忆轮次对象缺少对应的聊天轮次")
+        # 原项目归档可能保留指向已不存在轮次的记忆对象（例如旧版迁移或清理后只保留记忆），
+        # 上游格式允许这类来源引用；导入只需记忆正文与来源字段，不依赖聊天轮次表。
         if obj.get("kind") == "dynamic_thread":
             if ns != "dynamic_post" or obj.get("source_record_id") not in posts:
                 raise ArchiveError("记忆动态对象缺少对应的私密动态")
@@ -571,11 +569,11 @@ def inspect_upstream_v2(path: Path) -> dict[str, Any]:
     media = _inspect_media(rows["media"], members, warnings)
     conversations = _inspect_conversations(rows["conversations"], envelope["owner"], media["media_ids"])
     _inspect_contexts(rows["contexts"])
-    round_ids = _inspect_rounds(rows["chat_rounds"], envelope["owner"], conversations)
+    _inspect_rounds(rows["chat_rounds"], envelope["owner"], conversations)
     call_ids = _inspect_calls(rows["call_sessions"], envelope["owner"])
     _inspect_maintenance(rows, envelope["owner"], call_ids)
     posts, comment_ids = _inspect_dynamics(rows["dynamic_posts"], rows["dynamic_comments"], envelope["owner"], media["media_ids"])
-    objects = _inspect_memory_objects(rows["memory_objects"], envelope["owner"], round_ids, posts)
+    objects = _inspect_memory_objects(rows["memory_objects"], envelope["owner"], posts)
     acceptances = _inspect_memory_acceptances(rows["memory_acceptances"], objects)
     _inspect_memories(rows["memories"], objects, acceptances, posts, comment_ids)
     counts = {

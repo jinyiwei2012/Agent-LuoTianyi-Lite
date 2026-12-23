@@ -28,11 +28,27 @@ def test_round_materials_accept_real_conversation_uuid(tmp_path) -> None:
     assert loaded["counts"]["chat_rounds"] == 1
 
 
-def test_chat_round_memory_object_must_reference_real_round(tmp_path) -> None:
+def test_chat_round_memory_object_may_predate_missing_chat_round(tmp_path) -> None:
     payload, files = _payload()
+    # 原项目格式校验不要求记忆对象必须能在 chat_rounds 中找到对应轮次；例如旧版迁移或清理后
+    # 仅保留了记忆对象。Lite 导入只保留正文与来源字段，不依赖聊天轮次表。
     payload["memory_objects"][0]["source_record_id"] = "missing-round"
-    with pytest.raises(ArchiveError):
-        inspect_upstream_v2(package_v2(tmp_path / "dangling-round-object.zip", payload, files))
+    loaded = inspect_upstream_v2(package_v2(tmp_path / "orphan-round-object.zip", payload, files))
+    assert loaded["counts"]["memory_objects"] == 2
+
+
+def test_legacy_fact_with_chat_round_namespace_is_not_rejected(tmp_path) -> None:
+    payload, files = _payload()
+    payload["memory_objects"].append(
+        {
+            "id": "obj-legacy-chat", "kind": "accepted_fact", "source_namespace": "chat_round",
+            "source_record_id": "legacy-round-reference", "owner_character_id": "luotianyi",
+            "subject_user_id": "src-user", "visibility": "user_private",
+            "occurred_at": None, "created_at": "2026-01-02T03:04:05+00:00",
+        }
+    )
+    loaded = inspect_upstream_v2(package_v2(tmp_path / "legacy-chat-fact.zip", payload, files))
+    assert loaded["counts"]["memory_objects"] == 3
 
 
 def test_dynamic_thread_object_requires_real_post_without_contents(tmp_path) -> None:
