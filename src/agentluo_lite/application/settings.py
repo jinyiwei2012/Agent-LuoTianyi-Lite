@@ -54,6 +54,7 @@ class SettingsActions:
         return self.config.status()
 
     async def emit_models(self) -> None:
+        await self.events.emit("settings.updated", settings=self.view())
         await self.events.emit("models.updated", models=self.config.status())
 
     async def save_one_key(self, api_key: str, workspace_id: str | None = None) -> dict[str, Any]:

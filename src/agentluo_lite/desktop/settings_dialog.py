@@ -302,8 +302,8 @@ class SettingsDialog(QDialog):
         if checked:
             answer = QMessageBox.question(
                 self, "启用语音合成确认",
-                "启用后，每次自动朗读都会把台词与程序提供的参考音频上传到你所选的语音合成服务，可能产生调用费用；"
-                "服务商可能临时处理这些文件，本程序不承诺服务商零留存。合成结果仅作可清理缓存。\n\n确定启用吗？",
+                "验证与朗读会上传台词，可能产生费用。Flash 首次使用时会上传随包的活泼独白，在你的百炼空间创建并保留音色。"
+                "更换密钥或空间可能重新创建。关闭授权或清理缓存不会删除云端音色。旧版 Next 每次上传参考音频。\n\n确定启用吗？",
             )
             if answer != QMessageBox.StandardButton.Yes:
                 self.tts_consent.blockSignals(True)

@@ -13,6 +13,7 @@ from agentluo_lite.infrastructure.models.registry import (
     DASHSCOPE_COMPAT,
     DASHSCOPE_RERANK,
     DEFAULT_MODELS,
+    FLASH_MODEL,
     MODEL_CONFIG_KEYS,
     PREFERENCE_KEYS,
     PURPOSE_CONFIG_FIELDS,
@@ -627,10 +628,12 @@ class ModelConfigService:
         return current
 
     def tts_consent(self) -> bool:
+        if str(self.model_cfg("tts").get("model")).strip() == FLASH_MODEL and not self.settings.get("tts.enrollment", False):
+            return False
         return bool(self.settings.get("tts.consent", False))
 
     def set_tts_consent(self, consent: bool) -> None:
-        self.settings.update({"tts": {"consent": bool(consent)}})
+        self.settings.update({"tts": {"consent": bool(consent), "enrollment": bool(consent)}})
 
     def auto_read(self) -> bool:
         return bool(self.settings.get("tts.auto_read", True))

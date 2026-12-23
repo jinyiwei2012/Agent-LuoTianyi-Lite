@@ -581,6 +581,9 @@ class MainWindow(QMainWindow):
             self.stage.show_lyric("♪ 前奏…")
         self.audio.play_event(event)
 
+    def _ev_play_pcm(self, event: dict[str, Any]) -> None:
+        self.audio.push_pcm(event["play_id"], event["pcm"])
+
     def _ev_play_stop(self, event: dict[str, Any]) -> None:
         if self._quitting or not self._profile_ready:
             return

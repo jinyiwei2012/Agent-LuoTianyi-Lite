@@ -1,4 +1,4 @@
-"""统一音频播放器：朗读、点唱、触摸预制音与历史语音共用一路 QMediaPlayer。"""
+"""统一音频播放器：文件播放和流式朗读共用音量、口型和播放终态。"""
 
 from __future__ import annotations
 
@@ -11,11 +11,13 @@ import numpy as np
 from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtMultimedia import QAudioBuffer, QAudioBufferOutput, QAudioFormat, QAudioOutput, QMediaPlayer
 
+from .pcm import PcmOutput
+
 log = logging.getLogger(__name__)
 
 
 class AudioController(QObject):
-    """收到核心 play 事件后播放本地文件；只在自然播完或失败时回报一次终态。"""
+    """收到核心 play 事件后播放文件或实时音频；只在自然播完或失败时回报一次终态。"""
 
     mouth_level = Signal(float)
     finished = Signal(str, str)  # play_id, status(completed/failed)
@@ -23,6 +25,7 @@ class AudioController(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
+        self._pcm: PcmOutput | None = None
         self._player = QMediaPlayer(self)
         self._output = QAudioOutput(self)
         self._player.setAudioOutput(self._output)
@@ -50,6 +53,8 @@ class AudioController(QObject):
     def set_volume(self, volume: float) -> None:
         self._volume = max(0.0, min(1.0, float(volume)))
         self._output.setVolume(self._volume)
+        if self._pcm:
+            self._pcm.sink.setVolume(self._volume)
 
     @property
     def volume(self) -> float:
@@ -57,19 +62,37 @@ class AudioController(QObject):
 
     @property
     def is_playing(self) -> bool:
-        return self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        return self._pcm is not None or self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
 
     @property
     def current_play_id(self) -> str:
         return str((self._current or {}).get("play_id") or "")
 
     def play_event(self, event: dict[str, Any]) -> None:
+        if event.get("stream_rate"):
+            self.stop()
+            self._current = {"play_id": event["play_id"], "kind": "say", "event": event}
+            self._local = self._manual_stop = self._reported = False
+            self._pcm = PcmOutput(event["stream_rate"], self)
+            self._pcm.level.connect(self._level)
+            self._pcm.ended.connect(self._finish)
+            self._pcm.start(self._volume)
+            return
         self.play_file(
             str(event.get("audio_path") or ""),
             play_id=str(event.get("play_id") or ""),
             local=False,
             event=event,
         )
+
+    def push_pcm(self, play_id: str, data: bytes) -> None:
+        if self._pcm is not None and self.current_play_id == play_id:
+            self._pcm.push(data)
+
+    def _close_stream(self) -> None:
+        if self._pcm is not None:
+            self._pcm.close()
+            self._pcm = None
 
     def play_local(self, path: str, *, title: str = "") -> str:
         play_id = "local-" + Path(path).stem[:24] + "-" + str(id(path))
@@ -113,6 +136,7 @@ class AudioController(QObject):
         self._stop_player_silently()
 
     def _stop_player_silently(self) -> None:
+        self._close_stream()
         self.mouth_level.emit(0.0)
         try:
             self._player.stop()
@@ -131,6 +155,7 @@ class AudioController(QObject):
         if self._current is None or self._reported:
             return
         self._reported = True
+        self._close_stream()
         play_id = str(self._current.get("play_id") or "")
         local = self._local
         self._current = None
@@ -146,11 +171,17 @@ class AudioController(QObject):
             self.progress.emit(play_id, 0, 0)
 
     def _on_samples(self, buffer: QAudioBuffer) -> None:
+        if self._pcm is not None:
+            return
         if self._manual_stop or self._current is None or not buffer.frameCount():
             self.mouth_level.emit(0.0)
             return
         samples = np.frombuffer(buffer.constData(), dtype=np.float32, count=buffer.frameCount())
-        rms = float(np.sqrt(np.mean(samples * samples)))
+        self._level(float(np.sqrt(np.mean(samples * samples))))
+
+    def _level(self, rms: float) -> None:
+        if self._current is None:
+            return
         timing = self._current.get("event", {}).get("tts_timing")
         if timing and not self._current.get("signal_seen"):
             now = time.perf_counter()
@@ -167,7 +198,7 @@ class AudioController(QObject):
         self.mouth_level.emit(min(1.0, max(0.0, (rms - 0.003) * 10.0)))
 
     def _on_media_status(self, status: QMediaPlayer.MediaStatus) -> None:
-        if self._current is None or self._manual_stop:
+        if self._pcm is not None or self._current is None or self._manual_stop:
             return
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
             self._finish("completed")
@@ -175,13 +206,13 @@ class AudioController(QObject):
             self._finish("failed")
 
     def _on_error(self, error: QMediaPlayer.Error, error_string: str = "") -> None:
-        if error != QMediaPlayer.Error.NoError:
+        if self._pcm is None and error != QMediaPlayer.Error.NoError:
             log.info("音频播放错误：%s", error_string or int(error))
             if self._current is not None and not self._manual_stop:
                 self._finish("failed")
 
     def _on_state(self, state: QMediaPlayer.PlaybackState) -> None:
-        if state == QMediaPlayer.PlaybackState.StoppedState and self._current is not None and not self._manual_stop:
+        if self._pcm is None and state == QMediaPlayer.PlaybackState.StoppedState and self._current is not None and not self._manual_stop:
             # Stopped 可能是自然结束或错误；由 EndOfMedia/errorOccurred 判定。若播放器静默停止且未回报，延迟兜底。
             status = self._player.mediaStatus()
             if status in (QMediaPlayer.MediaStatus.EndOfMedia, QMediaPlayer.MediaStatus.InvalidMedia):

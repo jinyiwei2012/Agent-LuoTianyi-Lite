@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import aclosing
 import io
 import ipaddress
 import json
@@ -12,11 +13,14 @@ from urllib.parse import urlparse
 from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any
 
+from websockets.exceptions import WebSocketException
 import httpx
 import numpy as np
 from PIL import Image
 
 from agentluo_lite.infrastructure.models.config import PURPOSES, Endpoint, ModelConfigService
+from agentluo_lite.infrastructure.models.flash import FlashError, FlashVoice, stream_pcm
+from agentluo_lite.infrastructure.models.registry import FLASH_MODEL
 from agentluo_lite.infrastructure.redaction import redact
 from agentluo_lite.infrastructure.tts_timing import TtsTiming
 
@@ -89,6 +93,7 @@ class ModelClient:
         *,
         client: httpx.AsyncClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        flash_voice: FlashVoice | None = None,
         reference_loader: Callable[[str], tuple[bytes, str, str]] | None = None,
     ) -> None:
         self.config = config
@@ -97,6 +102,7 @@ class ModelClient:
         self._client: httpx.AsyncClient | None = client
         self._download_client: httpx.AsyncClient | None = None
         self.reference_loader = reference_loader
+        self.flash_voice = flash_voice
         self._active_requests = 0
         self._closed = False
 
@@ -492,6 +498,22 @@ class ModelClient:
         return sorted(parsed, key=lambda pair: (-pair[1], pair[0]))
 
     # ---------- 语音合成 ----------
+    async def stream_tts(self, text: str, endpoint: Endpoint) -> AsyncIterator[bytes]:
+        ep = self._resolve_endpoint("tts", endpoint)
+        if self._closed or ep.model != FLASH_MODEL or not text.strip() or self.flash_voice is None:
+            raise ModelError("Flash 朗读配置或台词无效")
+        if not self.config.settings.get("tts.enrollment", False) or not self.config.tts_consent():
+            raise ModelError("请先允许上传参考音频并注册百炼音色")
+        try:
+            voice = await self.flash_voice.resolve(ep, self._request_json)
+            async with aclosing(stream_pcm(ep, voice, text)) as chunks:
+                async for chunk in chunks:
+                    yield chunk
+        except FlashError as exc:
+            raise ModelError(str(exc)) from exc
+        except (WebSocketException, OSError, asyncio.TimeoutError, ValueError, KeyError) as exc:
+            raise ModelError(f"Flash 音色加载或流式连接失败（{type(exc).__name__}）") from exc
+
     async def synthesize_tts(
         self,
         text: str,
@@ -563,8 +585,6 @@ class ModelClient:
     async def verify(self, purpose: str, *, endpoint: Endpoint | None = None) -> tuple[bool, str]:
         if purpose not in PURPOSES:
             return False, f"未知用途：{purpose}"
-        if purpose == "tts" and self.reference_loader is None:
-            return False, "缺少参考音频"
         try:
             ep = self._resolve_endpoint(purpose, endpoint)
             if purpose in {"chat", "function"}:
@@ -590,6 +610,13 @@ class ModelClient:
                 await self.describe_image("请只回复：图片可用", probe, timeout=30, endpoint=ep)
                 return True, "图片理解连接正常"
             if purpose == "tts":
+                if ep.model == FLASH_MODEL:
+                    size = 0
+                    async for chunk in self.stream_tts("你好，我是洛天依。", ep):
+                        size += len(chunk)
+                    return True, f"流式合成正常（{size} 字节）"
+                if self.reference_loader is None:
+                    return False, "缺少参考音频"
                 audio, mime, _name = self.reference_loader("normal")
                 tts_extra = ep.extra or {}
                 blob = await self.synthesize_tts(

@@ -18,12 +18,14 @@ AgentluoChat-Lite 是独立实现的本地桌面程序，参考并选择性复�
 
 发布者已于 2026-12-22 确认拥有上述资源的再分发许可。以下声明的依据为发布者本人确认，未经独立核验；第三方若怀疑权利归属，请与发布者联系。
 
+新增的 `resources/tts/flash_lively.wav` 来自用户提供的 `clear_voice.wav` 第 98.8 至 117.8 秒，用于百炼 Flash 音色复刻。上面的历史许可确认未涵盖这段新增录音，公开分发前需核对授权范围。
+
 ## 第三方许可
 
 - **Live2D Cubism Core / SDK**（`live2d-py` 内置及随包模型）：遵循 Live2D 专有/开放软件许可；原文见 `resources/licenses/`。
 - **PySide6 / Qt**：LGPLv3/GPLv3/商业授权；Qt Multimedia 使用 FFmpeg（LGPL）等组件。
 - **PyOpenGL**：BSD 许可。
-- **httpx、Jinja2、NumPy、Pillow、ChromaDB** 等：遵循各自开源许可。
+- **websockets、httpx、Jinja2、NumPy、Pillow、ChromaDB** 等：遵循各自开源许可。
 - **soundfile / libsndfile**（仅制包工具需要）：遵循各自开源许可。
 
 ## 数据与隐私

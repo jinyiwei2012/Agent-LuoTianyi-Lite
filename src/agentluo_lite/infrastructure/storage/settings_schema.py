@@ -123,12 +123,12 @@ def validate_settings(settings: Any, *, reference_stems: set[str]) -> None:
         if not isinstance(item.get("at", ""), str) or len(item.get("at", "")) > 64:
             raise SettingsValidationError("验证时间非法")
     tts = settings.get("tts", {})
-    if not isinstance(tts, dict) or set(tts) - {"provider", "auto_read", "consent"}:
+    if not isinstance(tts, dict) or set(tts) - {"provider", "auto_read", "consent", "enrollment"}:
         raise SettingsValidationError("朗读设置非法")
     tts_provider = tts.get("provider", TTS_PROVIDER_DEFAULT)
     if not isinstance(tts_provider, str) or tts_provider not in TTS_PROVIDER_NAMES:
         raise SettingsValidationError("TTS 服务类型不受支持")
-    for key in ("auto_read", "consent"):
+    for key in ("auto_read", "consent", "enrollment"):
         if key in tts and not isinstance(tts[key], bool):
             raise SettingsValidationError("朗读开关非法")
     ui = settings.get("ui", {})

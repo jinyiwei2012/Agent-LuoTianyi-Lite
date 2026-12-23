@@ -16,6 +16,7 @@ from agentluo_lite.infrastructure.platform.secrets import normalize_url
 
 DASHSCOPE_COMPAT = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 DASHSCOPE_RERANK = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
+FLASH_MODEL = "qwen-audio-3.1-tts-flash"
 TTS_ENDPOINT_TEMPLATE = (
     "https://{workspace_id}.cn-beijing.maas.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer"
 )
@@ -95,13 +96,13 @@ PURPOSE_SPECS: dict[str, PurposeSpec] = {
     "tts": PurposeSpec(
         id="tts",
         label="语音合成（朗读）",
-        usage="把天依的台词连同参考音频上传到语音合成服务，可能产生费用与临时文件。",
+        usage="Flash 首次上传活泼独白在百炼创建音色，之后上传台词并流式朗读，可能产生费用。",
         providers=(PROVIDER_BAILIAN,),
-        default_model="qwen-audio-3.1-tts-next",
+        default_model=FLASH_MODEL,
         api_style="bailian_audio",
         default_base_url="",
         url_policy="bailian_tts",
-        extra_defaults=(("format", "wav"), ("sample_rate", 48000), ("channels", 1)),
+        extra_defaults=(("format", "wav"), ("sample_rate", 24000), ("channels", 1)),
         extra_fields=frozenset({"api_style", "format", "sample_rate", "channels", "rate"}),
         base_url_editable=False,
         requires_workspace_id=True,

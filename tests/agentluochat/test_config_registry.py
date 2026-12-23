@@ -609,6 +609,7 @@ async def test_frozen_endpoint_verify_uses_snapshot_for_bailian_purposes(paths, 
     embed_ticket = config.verification_ticket("embedding")
     rerank_ep = config.endpoint("rerank")
     rerank_ticket = config.verification_ticket("rerank")
+    config.save_manual("tts", model="qwen-audio-3.1-tts-next")
     tts_ep = config.endpoint("tts")
     tts_ticket = config.verification_ticket("tts")
     # 修改配置：向量维度/模型、重排模型、TTS 工作空间与密钥全部变化
@@ -998,7 +999,7 @@ async def test_frozen_tts_verify_uses_snapshot_audio_params(paths, backend: Fake
     _settings, _store, config, _profile = _config(paths)
     config.save_one_key("sk-base", "ws-test")
     config.save_manual(
-        "tts",
+        "tts", model="qwen-audio-3.1-tts-next",
         extra={"format": "mp3", "sample_rate": 24000, "channels": 2, "rate": 1.25},
     )
     ep = config.endpoint("tts")

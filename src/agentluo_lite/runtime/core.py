@@ -154,7 +154,7 @@ class Core:
         return self._prompt_library
 
     def _load_reference(self, tone: str) -> tuple[bytes, str, str]:
-        """按语气加载参考音频（每次 TTS 请求随请求上传）。"""
+        """为旧版 Next 按语气加载逐次上传的参考音频。"""
         key = str(tone or "normal")
         if key in self._ref_cache:
             return self._ref_cache[key]

@@ -162,10 +162,10 @@ def build_models_tab(dialog: SettingsDialog) -> None:
 
     voice = dialog._section(layout, "朗读与音量", (
         "自动朗读需要启用语音合成。首次开启时会请你确认上传授权。\n\n"
-        "每次合成都会把台词与参考音频上传到所选服务，可能产生费用。服务商可能临时处理文件。"
+        "Flash 首次使用或更换密钥、业务空间时会上传活泼独白注册云端音色，之后按台词流式播放。旧版 Next 每次上传参考音频。验证与朗读均可能计费。"
         "合成音频保存在本机，可在「程序运行」页清理。关闭自动朗读不影响点唱和手动回放。"
     ))
-    dialog.tts_consent = QCheckBox("允许语音合成上传台词和参考音频")
+    dialog.tts_consent = QCheckBox("允许上传台词、参考音频及注册百炼音色")
     dialog.auto_read = QCheckBox("自动朗读文字回复")
     voice.addWidget(dialog.tts_consent)
     voice.addWidget(dialog.auto_read)

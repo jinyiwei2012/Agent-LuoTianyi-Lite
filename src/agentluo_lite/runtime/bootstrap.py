@@ -7,6 +7,7 @@ from agentluo_lite.character.memory.maintenance import MaintenanceService
 from agentluo_lite.character.memory.service import MemoryService
 from agentluo_lite.character.skills.singing import SingingService
 from agentluo_lite.infrastructure.models.client import ModelClient
+from agentluo_lite.infrastructure.models.flash import FlashVoice
 from agentluo_lite.infrastructure.models.config import ModelConfigService, SettingsStore
 from agentluo_lite.infrastructure.platform.paths import ProfilePaths
 from agentluo_lite.infrastructure.storage.chat_db import ChatDB
@@ -36,6 +37,7 @@ def build_services(runtime: Core, profile: ProfilePaths) -> ProfileServices:
             client=runtime._http_client,
             transport=runtime._transport if runtime._http_client is None else None,
             reference_loader=runtime._load_reference,
+            flash_voice=FlashVoice(runtime.paths.resources / "tts" / "flash_lively.wav", runtime.paths.data / "voices"),
         )
         memory = MemoryService(
             profile, chat_db, memory_db, config, client, runtime.paths.index_dir(profile.version)
