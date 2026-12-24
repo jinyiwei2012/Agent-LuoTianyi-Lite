@@ -1,6 +1,9 @@
 """本地持久化失败不能变成成功回执，Windows 打包脚本同样如此。"""
 
 import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -84,3 +87,32 @@ async def test_cache_freed_excludes_failed_files(paths, backend, monkeypatch):
         assert core.cache_size() == 4
     finally:
         await core.shutdown()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 打包脚本")
+@pytest.mark.parametrize("case", ["failure", "missing", "stale", "success"])
+def test_windows_build_reports_only_new_executable(tmp_path, case):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    source = Path(__file__).resolve().parents[2] / "scripts" / "build_agentluochat_windows.ps1"
+    script = Path(shutil.copyfile(source, scripts / source.name))
+    exe = tmp_path / "dist/AgentluoChat-Lite/AgentluoChat-Lite.exe"
+    exe.parent.mkdir(parents=True)
+    if case == "stale":
+        exe.write_bytes(b"previous")
+    # 用安装根内的替身模拟 PyInstaller，禁止接触真实构建目录。
+    (tmp_path / "PyInstaller.py").write_text({
+        "failure": "raise SystemExit(9)",
+        "missing": "pass",
+        "stale": "pass",
+        "success": f"from pathlib import Path\nPath({str(exe)!r}).write_bytes(b'build')",
+    }[case], encoding="utf-8")
+    env = {**os.environ, "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", str(script)],
+        cwd=tmp_path, env=env, capture_output=True, timeout=40,
+    )
+    assert (result.returncode == 0) == (case == "success")
+    assert (b"Output: " in result.stdout) == (case == "success")
+    if case == "failure":
+        assert result.returncode == 9

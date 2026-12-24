@@ -8,10 +8,19 @@ if (-not (Test-Path "resources/song_pack/catalog.json")) {
     Write-Warning "resources/song_pack/catalog.json is missing; the build will have no singable segments."
 }
 $env:PYTHONPATH = (Join-Path $root "src")
+$exe = Join-Path $root "dist\AgentluoChat-Lite\AgentluoChat-Lite.exe"
+$previous = if (Test-Path -LiteralPath $exe -PathType Leaf) { (Get-Item -LiteralPath $exe).LastWriteTimeUtc }
 python -m PyInstaller --noconfirm --clean --windowed --name AgentluoChat-Lite `
     --collect-all live2d --collect-all chromadb --collect-all OpenGL `
     --add-data "resources;resources" `
     --hidden-import "agentluo_lite.__main__" `
     scripts/launch_agentluochat_lite.py
-Write-Host "Output: $root\dist\AgentluoChat-Lite\AgentluoChat-Lite.exe"
+if ($LASTEXITCODE -ne 0) {
+    exit $LASTEXITCODE
+}
+$artifact = Get-Item -LiteralPath $exe -ErrorAction Stop
+if ($artifact.PSIsContainer -or $artifact.Length -eq 0 -or $artifact.LastWriteTimeUtc -eq $previous) {
+    throw "PyInstaller did not produce a new executable."
+}
+Write-Host "Output: $exe"
 Write-Host "resources are bundled under _internal\resources; runtime data is created next to the exe on first launch."
