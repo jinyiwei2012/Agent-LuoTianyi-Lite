@@ -293,6 +293,10 @@ async def test_prepare_natural_mood_random_ability_and_cancellation_go_to_functi
             ("唱首歌吧", {"kind": "clarify", "song_name": None}),
             ("唱一首歌", {"kind": "no_sing"}),
             ("随便来首歌吧", {"kind": "no_sing"}),
+            ("来一首《66CCFF》", {"kind": "no_match"}),
+            ("来一首欢快的吧", {"kind": "clarify"}),
+            ("点一首66CCFF", {"kind": "no_match"}),
+            ("来首小星星，算了", {"kind": "no_sing"}),
             ("你会唱什么歌呀", {"kind": "no_sing"}),
             ("唱一首不存在的歌", {"kind": "no_match"}),
             ("唱一首测试小星星，算了不唱了", {"kind": "no_sing"}),
@@ -308,6 +312,13 @@ async def test_prepare_natural_mood_random_ability_and_cancellation_go_to_functi
             assert plan is not None, text
             assert plan.kind == response["kind"], (text, plan)
             assert plan.segment is None, text
+        before = len(_function_requests(backend))
+        assert await core.singing.prepare("帮我挑点首饰吧") is None
+        assert len(_function_requests(backend)) == before
+        backend.function_responses.append(json.dumps({"kind": "sing", "song_id": "s_star", "segment_id": "seg01"}))
+        plan = await core.singing.prepare("来一首《小星星》")
+        assert plan and plan.selection and plan.selection.song_id == "s_star"
+        assert len(_function_requests(backend)) == before + 1
         assert core.chat_db.query("SELECT * FROM messages WHERE kind='sing'") == []
         assert not backend.get_requests
     finally:

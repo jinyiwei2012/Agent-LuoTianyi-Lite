@@ -80,7 +80,8 @@ async def test_index_lifecycle_recall_and_rerank_change(paths, backend, monkeypa
         assert started["started"] is True
         await wait_until(lambda: core._index_task is not None and core._index_task.done(), timeout=30)
         status = await core.memory_status()
-        assert status["state"] == "error" and "失败" in status["reason"]
+        assert status["state"] == "mismatch"  # 保留的上一代仍与新模型不匹配。
+        assert status["progress"]["status"] == "error" and "失败" in status["progress"]["error"]
         await asyncio.sleep(0.1)
         requests_after_failure = len([r for r in backend.requests if r["url"].endswith("/embeddings")])
         await asyncio.sleep(0.2)
@@ -323,9 +324,9 @@ async def test_restart_inside_old_cancelled_event_keeps_new_build_and_ignores_st
         captured: dict = {}
         original_build = core.memory.build_index
 
-        async def capture_build(*, progress=None, cancel_event=None):
+        async def capture_build(*, progress=None, cancel_event=None, endpoint=None):
             captured["progress"] = progress
-            return await original_build(progress=progress, cancel_event=cancel_event)
+            return await original_build(progress=progress, cancel_event=cancel_event, endpoint=endpoint)
 
         core.memory.build_index = capture_build
         restart = {"started": None}
@@ -394,16 +395,17 @@ async def test_index_build_freezes_embedding_endpoint_across_batches(paths, back
         assert [call["count"] for call in calls] == [10, 7]
         assert all(call["endpoint"] == old_model["model"] for call in calls)
         embed_requests = [r for r in backend.requests if r["url"].endswith("/embeddings")]
-        assert embed_requests and all(r["body"]["model"] == old_model["model"] for r in embed_requests)
+        # 已冻结的第二批不得转用新配置，旧绑定已变更时也不得再外发。
+        assert len(embed_requests) == 1 and embed_requests[0]["body"]["model"] == old_model["model"]
         assert not any(r["body"]["model"] == "text-embedding-v5" for r in embed_requests)
-        assert (await core.memory_status())["state"] == "mismatch"
+        assert (await core.memory_status())["state"] == "error"
         await core.save_manual_model(
             "embedding",
             base_url=old_model["base_url"],
             model=old_model["model"],
             extra={"dimensions": int(old_model.get("dimensions") or 1024)},
         )
-        status = await core.memory_status()
+        status = await _build(core)
         assert status["state"] == "ready" and status["build_active"] is False
     finally:
         await core.shutdown()

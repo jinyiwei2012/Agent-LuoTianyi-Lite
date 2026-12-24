@@ -58,6 +58,7 @@ async def test_tts_download_failure_keeps_timing_and_does_not_retry(paths, backe
     core = make_core(paths, backend)
     try:
         await configure_one_key(core)
+        await core.set_tts_consent(True)
         caplog.set_level(logging.INFO, logger="agentluo_lite.infrastructure.tts_timing")
         backend.tts_url = "https://93.184.216.34/not-found"
         with pytest.raises(ModelError, match="404"):
@@ -86,6 +87,7 @@ async def test_tts_transport_wait_inline_audio_and_cancellation(paths, backend, 
         core = make_core(paths, backend, http_client=client)
         try:
             await configure_one_key(core)
+            await core.set_tts_consent(True)
             caplog.set_level(logging.INFO, logger="agentluo_lite.infrastructure.tts_timing")
             assert await core.client.synthesize_tts("测试", b"reference", "audio/wav") == backend.tts_audio
             request = next(r for r in records(caplog) if r["stage"] == "request")

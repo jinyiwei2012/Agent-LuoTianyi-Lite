@@ -37,17 +37,19 @@ async def test_index_batch_and_child_task_do_not_continue_across_foreground_epoc
         await configure_one_key(core)
         client = core.client
         frozen = core.config.endpoint("embedding")
-        await client.embed(["用户确认的首批记录"], endpoint=frozen)
+        with pytest.raises(AdmissionDenied):
+            await client.embed(["仅冻结端点不代表用户授权"], endpoint=frozen)
+        await client.embed(["用户确认的首批记录"], endpoint=frozen, confirmed=True)
         epoch = 2  # 已离开又恢复前台，旧任务仍不得继续上传
         with pytest.raises(AdmissionDenied):
-            await asyncio.create_task(client.embed(["第二批记录"], endpoint=frozen))
+            await asyncio.create_task(client.embed(["第二批记录"], endpoint=frozen, confirmed=True))
         client.begin_operation()
         assert (await core.verify_model("embedding"))["ok"]
         with pytest.raises(AdmissionDenied):
             await client.rerank("当前消息", ["历史原文"])
         await core.clear_model_key("embedding")
         with pytest.raises(AdmissionDenied):
-            await client.embed(["旧密钥不再可用"], endpoint=frozen)
+            await client.embed(["旧密钥不再可用"], endpoint=frozen, confirmed=True)
         assert len(backend.requests) == 2
     finally:
         await core.shutdown()
@@ -76,7 +78,10 @@ async def test_background_between_download_redirects_stops_follow_up(paths, back
         await core.shutdown()
 
 
-@pytest.mark.parametrize("pause", ["before_upload", "while_loading", "after_upload", "after_connect", "before_text", "revoke", "after_text"])
+@pytest.mark.parametrize("pause", [
+    "before_upload", "while_loading", "after_upload", "after_connect", "before_text", "revoke", "desktop_revoke",
+    "after_text",
+])
 async def test_flash_checks_permission_at_each_outbound_step(paths, backend, monkeypatch, pause):
     epoch = 3
     sent = []
@@ -112,13 +117,13 @@ async def test_flash_checks_permission_at_each_outbound_step(paths, backend, mon
             assert sent[-1] == "run-task"
             if pause == "before_text":
                 epoch = None
-            if pause == "revoke":
+            if pause in {"revoke", "desktop_revoke"}:
                 await core.set_tts_consent(False)
             return json.dumps({"header": {"task_id": self.task_id, "event": "task-started"}})
 
     monkeypatch.setattr(flash, "connect", lambda *args, **kwargs: Socket())
     monkeypatch.setattr(backend, "handler", register)
-    core = make_core(paths, backend, admission=lambda: epoch)
+    core = make_core(paths, backend, admission=None if pause == "desktop_revoke" else lambda: epoch)
     try:
         await core.save_one_key("test", "ws-test")
         await core.set_tts_consent(True)
@@ -141,7 +146,7 @@ async def test_flash_checks_permission_at_each_outbound_step(paths, backend, mon
         expected = ["register", "connect", "run-task", "continue-task"]
         count = {
             "before_upload": 0, "while_loading": 0, "after_upload": 1, "after_connect": 2,
-            "before_text": 3, "revoke": 3, "after_text": 4,
+            "before_text": 3, "revoke": 3, "desktop_revoke": 3, "after_text": 4,
         }
         assert sent == expected[:count[pause]]
     finally:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
 from contextvars import ContextVar
 import io
 import ipaddress
@@ -11,7 +11,7 @@ import logging
 import socket
 from urllib.parse import urljoin
 from urllib.parse import urlparse
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from typing import Any
 
 from websockets.exceptions import WebSocketException
@@ -37,6 +37,10 @@ class ModelNotReady(ModelError):
 
 class AdmissionDenied(ModelNotReady):
     """当前任务失去外发资格，不把它记为模型验证失败。"""
+
+
+class ReadAloudDisabled(AdmissionDenied):
+    """用户关闭了朗读授权或自动朗读，交付台词时仅保留文字。"""
 
 
 # 同一操作派生的任务继承该代次，前台恢复只能放行新操作。
@@ -89,6 +93,7 @@ class ModelClient:
         transport: httpx.AsyncBaseTransport | None = None,
         flash_voice: FlashVoice | None = None,
         admission: Callable[[], int | None] | None = None,
+        exiting: Callable[[], bool] | None = None,
         reference_loader: Callable[[str], tuple[bytes, str, str]] | None = None,
     ) -> None:
         self.config = config
@@ -99,6 +104,8 @@ class ModelClient:
         self.reference_loader = reference_loader
         self.flash_voice = flash_voice
         self._admission = admission
+        self._exiting = exiting
+        self._automatic_read = ContextVar("automatic_read", default=False)
         self._active_requests = 0
         self._closed = False
 
@@ -107,17 +114,27 @@ class ModelClient:
         if self._admission is not None:
             _operation_epoch.set(self._admission())
 
+    @contextmanager
+    def automatic_read(self) -> Iterator[None]:
+        """仅自动朗读及其子任务依赖自动开关，不影响并发的手动验证和注册。"""
+        token = self._automatic_read.set(True)
+        try:
+            yield
+        finally:
+            self._automatic_read.reset(token)
+
     def _admit(self, ep: Endpoint) -> None:
+        # 退出排空期间客户端仍然打开，已获操作许可的任务也不能发起下一次请求。
+        if self._closed or (self._exiting is not None and self._exiting()):
+            raise AdmissionDenied("应用正在退出或档案已关闭，已停止发送")
+        self.check_binding(ep)
+        if ep.purpose == "tts":
+            if not self.config.tts_consent():
+                raise ReadAloudDisabled("未授权朗读，已停止发送")
+            if self._automatic_read.get() and not self.config.auto_read():
+                raise ReadAloudDisabled("自动朗读已关闭，已停止发送")
         if self._admission is None:
             return
-        # 验证结果等显示字段可能在请求期间变化，只有实际外发配置参与比对。
-        live = self.config.endpoint(ep.purpose)
-        if not live.ready or (live.base_url, live.model, live.api_key, live.extra) != (
-            ep.base_url, ep.model, ep.api_key, ep.extra
-        ):
-            raise AdmissionDenied("模型配置已变更，已停止发送")
-        if ep.purpose == "tts" and not self.config.tts_consent():
-            raise AdmissionDenied("未授权朗读，已停止发送")
         epoch = self._admission()
         try:
             expected = _operation_epoch.get()
@@ -125,12 +142,22 @@ class ModelClient:
             # 直接调用模型的临时任务，没有上层调度时在首次外发绑定。
             _operation_epoch.set(epoch)
             expected = epoch
-        if epoch is None or epoch < 0 or epoch != expected or self._closed:
+        if epoch is None or epoch < 0 or epoch != expected:
             raise AdmissionDenied("应用已切至后台或档案已切换，已停止发送")
 
-    def _check_recall(self, endpoint: Endpoint | None) -> None:
-        # 已确认的建索引任务和固定测试文本验证会传入冻结端点，独立于自动回忆开关。
-        if self._admission is not None and endpoint is None and not self.config.settings.get("memory.recall_enabled", False):
+    def check_binding(self, ep: Endpoint) -> None:
+        # 验证结果等显示字段可能在请求期间变化，只有实际外发配置参与比对。
+        live = self.config.endpoint(ep.purpose)
+        if not live.ready or (live.base_url, live.model, live.api_key, live.extra) != (
+            ep.base_url, ep.model, ep.api_key, ep.extra
+        ):
+            raise AdmissionDenied("模型配置已变更，已停止发送")
+
+    def _check_recall(self, endpoint: Endpoint | None, confirmed: bool) -> None:
+        # 只有单独确认的建索引和固定文本验证可以在关闭自动回忆时使用其冻结端点。
+        if confirmed and endpoint is not None:
+            return
+        if not self.config.settings.get("memory.recall_enabled", False):
             raise AdmissionDenied("长期回忆已关闭，已停止发送")
 
     def _ensure_client(self) -> httpx.AsyncClient:
@@ -381,8 +408,9 @@ class ModelClient:
         json_mode: bool = False,
         extra_body: dict[str, Any] | None = None,
         timeout: float = 120.0,
+        endpoint: Endpoint | None = None,
     ) -> AsyncIterator[str]:
-        ep = self.endpoint(purpose)
+        ep = self._resolve_endpoint(purpose, endpoint)
         url = _openai_url(ep.base_url, "chat/completions")
         payload = self._chat_payload(
             ep, messages, temperature=temperature, top_p=top_p, max_tokens=max_tokens,
@@ -449,10 +477,11 @@ class ModelClient:
 
     # ---------- 向量 ----------
     async def embed(
-        self, texts: Sequence[str], *, timeout: float = 30.0, endpoint: Endpoint | None = None
+        self, texts: Sequence[str], *, timeout: float = 30.0, endpoint: Endpoint | None = None,
+        confirmed: bool = False,
     ) -> list[list[float]]:
         ep = self._resolve_endpoint("embedding", endpoint)
-        self._check_recall(endpoint)
+        self._check_recall(endpoint, confirmed)
         items = [str(text) for text in texts]
         if not items:
             return []
@@ -495,9 +524,10 @@ class ModelClient:
         top_n: int | None = None,
         timeout: float = 30.0,
         endpoint: Endpoint | None = None,
+        confirmed: bool = False,
     ) -> list[tuple[int, float]]:
         ep = self._resolve_endpoint("rerank", endpoint)
-        self._check_recall(endpoint)
+        self._check_recall(endpoint, confirmed)
         docs = [str(doc) for doc in documents]
         if not docs:
             return []
@@ -534,7 +564,8 @@ class ModelClient:
         if self._closed or ep.model != FLASH_MODEL or self.flash_voice is None:
             raise ModelError("Flash 朗读配置无效")
         if not self.config.settings.get("tts.enrollment", False) or not self.config.tts_consent():
-            raise ModelError("请先允许上传参考音频并注册百炼音色")
+            error = ReadAloudDisabled if self._automatic_read.get() else ModelError
+            raise error("请先允许上传参考音频并注册百炼音色")
         try:
             self._admit(ep)
             return await self.flash_voice.resolve(ep, self._request_json)
@@ -641,10 +672,12 @@ class ModelClient:
                 )
                 return True, "连接正常"
             if purpose == "embedding":
-                vectors = await self.embed(["连接验证"], timeout=30, endpoint=ep)
+                vectors = await self.embed(["连接验证"], timeout=30, endpoint=ep, confirmed=True)
                 return True, f"向量正常（维度 {len(vectors[0])}）"
             if purpose == "rerank":
-                results = await self.rerank("连接验证", ["连接验证", "无关文本"], top_n=2, timeout=30, endpoint=ep)
+                results = await self.rerank(
+                    "连接验证", ["连接验证", "无关文本"], top_n=2, timeout=30, endpoint=ep, confirmed=True
+                )
                 return True, f"重排正常（返回 {len(results)} 条）"
             if purpose == "image":
                 with io.BytesIO() as buf:

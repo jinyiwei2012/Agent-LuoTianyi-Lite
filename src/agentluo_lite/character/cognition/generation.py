@@ -46,6 +46,7 @@ class ReplyGenerator:
         if cancelled():
             raise asyncio.CancelledError
         address_instruction, preference_context = build_preference_context(self.config.preferences())
+        function = self.config.endpoint("function") if not proactive else None
         if proactive:
             query = "主动发起或延续一次交谈"
             reply_topic = "（现在没有新的用户消息。你可以主动发起或延续一次交谈；如果实在没有想说的，可以保持沉默。）"
@@ -71,12 +72,11 @@ class ReplyGenerator:
             # 选曲/回忆使用原始用户文本（不带编号前缀），保证显式点歌命令能正确匹配
             query = "\n".join(raw_parts)
         # 长期回忆
-        memory_text = ""
+        recall = None
         try:
             if cancelled():
                 raise asyncio.CancelledError
             recall = await self.memory.recall(query, exclude_round_ids={round_id})
-            memory_text = recall.render() if recall.available else ""
             if not recall.available and recall.reason and self.config.settings.get("memory.recall_enabled", False):
                 notify("memory.unavailable", reason=recall.reason, round_id=round_id)
         except asyncio.CancelledError:
@@ -92,7 +92,7 @@ class ReplyGenerator:
             if cancelled():
                 raise asyncio.CancelledError
             try:
-                plan = await self.singing.prepare(query)
+                plan = await self.singing.prepare(query, endpoint=function)
             except Exception as exc:  # noqa: BLE001
                 log.info("点歌规划失败：%s", type(exc).__name__)
                 plan = None
@@ -105,6 +105,8 @@ class ReplyGenerator:
                 elif plan.kind in {"no_sing", "no_match", "clarify"}:
                     singing_context = plan.context or ""
             knowledge = self.singing.knowledge_context(query)
+        # 点歌可能长时间等待。最后一次等待结束后再核验材料，同步组装并提交聊天。
+        memory_text = self.memory.revalidate(recall).render() if recall is not None else ""
         extra_knowledge = "\n".join(part for part in (memory_text, knowledge) if part)
         conversation_history = self.maintenance.render_history()
         template = self.prompts.reply_template("reply_agentluo")
@@ -128,10 +130,11 @@ class ReplyGenerator:
         self, round_id: str, inputs: list[dict[str, Any]], *, proactive: bool,
         cancelled: Callable[[], bool], notify: Callable[..., None],
     ) -> AsyncIterator[ReplyDraft | SingingSelection]:
+        chat = self.config.endpoint("chat")
         messages, selection, segment = await self._context(round_id, inputs, proactive, cancelled, notify)
         if cancelled():
             raise asyncio.CancelledError
-        if not self.config.endpoint("chat").ready:
+        if not chat.ready:
             raise ModelNotReady("聊天模型尚未就绪，请先在设置中配置并验证聊天模型")
         parser = StreamingReplyParser(self.tone_mapper, segment=segment)
 
@@ -145,7 +148,7 @@ class ReplyGenerator:
                 else:
                     yield item
 
-        async for delta in self.client.chat_stream("chat", messages):
+        async for delta in self.client.chat_stream("chat", messages, endpoint=chat):
             if cancelled():
                 raise asyncio.CancelledError
             for part in resolve(parser.feed(delta)):

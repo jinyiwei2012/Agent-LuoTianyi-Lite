@@ -60,6 +60,7 @@ def build_services(runtime: Core, profile: ProfilePaths) -> ProfileServices:
         memory_db = MemoryDB(profile.memory_db)
         client = ModelClient(
             config,
+            exiting=lambda: runtime._exiting,
             admission=(lambda: runtime.admission() if runtime.profile.version == profile.version else None)
             if runtime.admission is not None else None,
             client=runtime._http_client,

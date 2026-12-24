@@ -32,6 +32,7 @@ async def test_tts_download_url_ssrf_guards(paths, backend) -> None:
     core = make_core(paths, backend)
     try:
         await configure_one_key(core)
+        await core.set_tts_consent(True)
         for bad_url in (
             "http://93.184.216.34/audio.wav",
             "https://127.0.0.1/audio.wav",
@@ -236,6 +237,7 @@ async def test_bailian_signed_audio_download_upgrades_only_result_host(paths, ba
     core = make_core(paths, backend)
     try:
         await configure_one_key(core)
+        await core.set_tts_consent(True)
         monkeypatch.setattr(socket, "getaddrinfo", lambda *args: [(0, 0, 0, "", ("93.184.216.34", 443))])
         host = "dashscope-result-bj.oss-cn-beijing.aliyuncs.com"
         backend.tts_url = f"http://{host}/audio.wav?signature=x%2By%3D"

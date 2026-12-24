@@ -11,7 +11,7 @@ import pytest
 
 import agentluo_lite.infrastructure.models.registry as model_registry
 import agentluo_lite.infrastructure.models.config as settings_module
-from agentluo_lite.infrastructure.models.client import ModelClient
+from agentluo_lite.infrastructure.models.client import AdmissionDenied, ModelClient
 from agentluo_lite.infrastructure.platform.paths import InstallPaths
 from agentluo_lite.infrastructure.platform.secrets import SecretError, SecretStore
 from agentluo_lite.infrastructure.models.config import (
@@ -567,9 +567,6 @@ async def test_frozen_endpoint_verify_uses_snapshot_for_custom_purposes(paths, b
     chat_ticket = config.verification_ticket("chat")
     image_ep = config.endpoint("image")
     image_ticket = config.verification_ticket("image")
-    # 冻结后配置被修改：验证请求仍应使用旧快照
-    config.save_manual("chat", base_url="https://second.example/v1", model="model-second", api_key="sk-second")
-    config.save_manual("image", base_url="https://img-second.example/v1", model="image-second", api_key="sk-img-second")
 
     client = ModelClient(config, transport=httpx.MockTransport(backend.handler))
     try:
@@ -579,6 +576,7 @@ async def test_frozen_endpoint_verify_uses_snapshot_for_custom_purposes(paths, b
         assert request["url"] == "https://first.example/v1/chat/completions"
         assert request["headers"]["authorization"] == "Bearer sk-first"
         assert request["body"]["model"] == "model-first"
+        config.save_manual("chat", base_url="https://second.example/v1", model="model-second", api_key="sk-second")
         assert config.commit_verification(chat_ticket, True, message) is False
 
         ok, message = await client.verify("image", endpoint=image_ep)
@@ -587,7 +585,14 @@ async def test_frozen_endpoint_verify_uses_snapshot_for_custom_purposes(paths, b
         assert request["url"] == "https://img-first.example/v1/chat/completions"
         assert request["headers"]["authorization"] == "Bearer sk-img-first"
         assert request["body"]["model"] == "image-first"
+        config.save_manual("image", base_url="https://img-second.example/v1", model="image-second", api_key="sk-img-second")
         assert config.commit_verification(image_ticket, True, message) is False
+
+        # 已发送的结果不能写回新配置，尚未发送的旧快照也不能再使用。
+        for frozen in (chat_ep, image_ep):
+            with pytest.raises(AdmissionDenied):
+                await client.verify(frozen.purpose, endpoint=frozen)
+        assert len(backend.requests) == 2
 
         # 不传 endpoint 的既有调用仍使用当前配置
         ok, message = await client.verify("chat")
@@ -612,16 +617,7 @@ async def test_frozen_endpoint_verify_uses_snapshot_for_bailian_purposes(paths, 
     config.save_manual("tts", model="qwen-audio-3.1-tts-next")
     tts_ep = config.endpoint("tts")
     tts_ticket = config.verification_ticket("tts")
-    # 修改配置：向量维度/模型、重排模型、TTS 工作空间与密钥全部变化
-    config.save_manual("embedding", model="embed-new", extra={"dimensions": 8})
-    config.save_manual("rerank", model="rerank-new")
-    config.save_manual(
-        "tts",
-        provider="bailian",
-        workspace_id="ws-new",
-        model="tts-new",
-        api_key="sk-tts-new",
-    )
+    config.set_tts_consent(True)
 
     client = ModelClient(
         config,
@@ -636,6 +632,7 @@ async def test_frozen_endpoint_verify_uses_snapshot_for_bailian_purposes(paths, 
         assert request["headers"]["authorization"] == "Bearer sk-base"
         assert request["body"]["model"] == "text-embedding-v4"
         assert request["body"]["dimensions"] == 4
+        config.save_manual("embedding", model="embed-new", extra={"dimensions": 8})
         assert config.commit_verification(embed_ticket, True, message) is False
 
         ok, message = await client.verify("rerank", endpoint=rerank_ep)
@@ -644,6 +641,7 @@ async def test_frozen_endpoint_verify_uses_snapshot_for_bailian_purposes(paths, 
         assert request["url"] == DASHSCOPE_RERANK
         assert request["headers"]["authorization"] == "Bearer sk-base"
         assert request["body"]["model"] == "qwen3.7-text-rerank"
+        config.save_manual("rerank", model="rerank-new")
         assert config.commit_verification(rerank_ticket, True, message) is False
 
         ok, message = await client.verify("tts", endpoint=tts_ep)
@@ -654,7 +652,15 @@ async def test_frozen_endpoint_verify_uses_snapshot_for_bailian_purposes(paths, 
         )
         assert request["headers"]["authorization"] == "Bearer sk-base"
         assert request["body"]["model"] == "qwen-audio-3.1-tts-next"
+        config.save_manual(
+            "tts", provider="bailian", workspace_id="ws-new", model="tts-new", api_key="sk-tts-new",
+        )
         assert config.commit_verification(tts_ticket, True, message) is False
+
+        for frozen in (embed_ep, rerank_ep, tts_ep):
+            with pytest.raises(AdmissionDenied):
+                await client.verify(frozen.purpose, endpoint=frozen)
+        assert len(backend.requests) == 3
 
         # 不传 endpoint 时按当前配置校验
         ok, message = await client.verify("tts")
@@ -1006,8 +1012,7 @@ async def test_frozen_tts_verify_uses_snapshot_audio_params(paths, backend: Fake
     extra = dict(ep.extra or {})
     assert (extra["format"], extra["sample_rate"], extra["channels"], extra["rate"]) == ("mp3", 24000, 2, 1.25)
     ticket = config.verification_ticket("tts")
-    # 冻结后修改 TTS 输出参数：验证仍应按快照参数请求
-    config.save_manual("tts", extra={"format": "wav", "sample_rate": 48000, "channels": 1, "rate": 0.8})
+    config.set_tts_consent(True)
     client = ModelClient(
         config,
         transport=httpx.MockTransport(backend.handler),
@@ -1025,7 +1030,11 @@ async def test_frozen_tts_verify_uses_snapshot_audio_params(paths, backend: Fake
         assert (payload["format"], payload["sample_rate"], payload["channels"], payload["rate"]) == (
             "mp3", 24000, 2, 1.25
         )
+        config.save_manual("tts", extra={"format": "wav", "sample_rate": 48000, "channels": 1, "rate": 0.8})
         assert config.commit_verification(ticket, True, message) is False
+        with pytest.raises(AdmissionDenied):
+            await client.verify("tts", endpoint=ep)
+        assert len(backend.requests) == 1
 
         ok, message = await client.verify("tts")
         assert ok is True, message

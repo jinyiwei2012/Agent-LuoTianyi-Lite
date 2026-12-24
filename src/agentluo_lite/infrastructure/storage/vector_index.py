@@ -1,6 +1,7 @@
 """个人记忆的派生向量索引。名称由构建返回，后续读写必须绑定同一代。"""
 from __future__ import annotations
 
+import re
 import sqlite3
 import threading
 import uuid
@@ -17,6 +18,7 @@ class IndexCorrupt(ValueError):
 
 class VectorIndex(Protocol):
     def reset(self, name: str) -> str: ...
+    def prune(self, keep: str | None) -> None: ...
     def upsert(self, name: str, ids: list[str], vectors: list[list[float]]) -> None: ...
     def query(self, name: str, vector: list[float], limit: int) -> list[str]: ...
     def count(self, name: str) -> int: ...
@@ -46,11 +48,16 @@ class ChromaVectorIndex:
             return self._client
 
     def reset(self, name: str) -> str:
+        generation = f"{name}_{uuid.uuid4().hex}"
+        self._open().create_collection(name=generation, metadata={"hnsw:space": "cosine"})
+        return generation
+
+    def prune(self, keep: str | None) -> None:
         client = self._open()
-        if any(c.name == name for c in client.list_collections()):
-            client.delete_collection(name)
-        client.create_collection(name=name, metadata={"hnsw:space": "cosine"})
-        return name
+        for collection in client.list_collections():
+            name = collection.name
+            if name != keep and re.fullmatch(r"memory_[0-9a-f]{16}(_[0-9a-f]{32})?", name):
+                client.delete_collection(name)
 
     def upsert(self, name: str, ids: list[str], vectors: list[list[float]]) -> None:
         self._open().get_collection(name).upsert(ids=ids, embeddings=vectors)
@@ -87,28 +94,41 @@ def _unit(vector: list[float]) -> np.ndarray:
 
 
 class SQLiteVectorIndex:
-    """每个档案独用一个派生库。每次操作在同一工作线程内开闭连接。"""
+    """每一代使用独立派生库，旧档的 vectors.sqlite 仍可直接读取。"""
 
     def __init__(self, index_root: Path):
-        self._path = index_root / "vectors.sqlite"
+        self._root = index_root
         self._lock = threading.Lock()
 
+    def _path(self, name: str) -> Path:
+        # 只有本程序生成的代次后缀可以参与文件名，旧代次仍须核验库内 metadata。
+        if re.fullmatch(r"v2_[0-9a-f]{32}", name):
+            return self._root / f"vectors.{name}.sqlite"
+        return self._root / "vectors.sqlite"
+
     def reset(self, name: str) -> str:
-        generation = f"{name}_{uuid.uuid4().hex}"
         with self._lock:
-            # 只在用户已确认的显式重建中替换旧库，包括无法打开的损坏库。
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.unlink(missing_ok=True)
-            with closing(sqlite3.connect(self._path)) as db, db:
+            self._root.mkdir(parents=True, exist_ok=True)
+            prefix = "v2" if (self._root / "vectors.sqlite").exists() else name
+            generation = f"{prefix}_{uuid.uuid4().hex}"
+            with closing(sqlite3.connect(self._path(generation))) as db, db:
                 db.execute("CREATE TABLE metadata (generation TEXT NOT NULL, dimensions INTEGER)")
                 db.execute("INSERT INTO metadata VALUES (?, NULL)", (generation,))
                 db.execute("CREATE TABLE vectors (id TEXT PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID")
         return generation
 
+    def prune(self, keep: str | None) -> None:
+        with self._lock:
+            active = self._path(keep) if keep else None
+            for path in self._root.glob("vectors*.sqlite"):
+                if path != active and re.fullmatch(r"vectors(?:\.v2_[0-9a-f]{32})?\.sqlite", path.name):
+                    path.unlink(missing_ok=True)
+
     @contextmanager
     def _open(self, name: str) -> Iterator[tuple[sqlite3.Connection, int | None]]:
         # mode=rw 保证缺失的索引不能被隐式创建成空结果。
-        with self._lock, closing(sqlite3.connect(self._path.resolve().as_uri() + "?mode=rw", uri=True)) as db, db:
+        uri = self._path(name).resolve().as_uri() + "?mode=rw"
+        with self._lock, closing(sqlite3.connect(uri, uri=True)) as db, db:
             generation, dimensions = db.execute("SELECT generation, dimensions FROM metadata").fetchone()
             if generation != name:
                 raise ValueError("向量索引代次不匹配")

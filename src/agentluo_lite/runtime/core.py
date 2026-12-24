@@ -837,7 +837,7 @@ class Core:
             cancelled = False
             failure: Exception | None = None
             try:
-                await memory.build_index(progress=progress, cancel_event=cancel_event)
+                await memory.build_index(progress=progress, cancel_event=cancel_event, endpoint=endpoint)
             except asyncio.CancelledError:
                 cancelled = True
             except Exception as exc:  # noqa: BLE001

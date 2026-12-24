@@ -17,7 +17,7 @@ from agentluo_lite.character.cognition.reply_text import (
 )
 from agentluo_lite.character.skills.singing import SingingSelection, SingingService
 from agentluo_lite.infrastructure.events import EventBus
-from agentluo_lite.infrastructure.models.client import ModelClient, ModelError
+from agentluo_lite.infrastructure.models.client import ModelClient, ModelError, ReadAloudDisabled
 from agentluo_lite.infrastructure.models.config import Endpoint, ModelConfigService
 from agentluo_lite.infrastructure.models.flash import SAMPLE_RATE
 from agentluo_lite.infrastructure.models.registry import FLASH_MODEL
@@ -102,12 +102,13 @@ class SegmentDelivery:
         if not sound.strip() or endpoint is None:
             await self._present_say(rt, draft)
             return
-        if endpoint.model == FLASH_MODEL:
-            await self._deliver_flash(rt, draft, sound, endpoint, timing)
-            return
-        row = await self._present_say(rt, draft)
-        if row and not self._sound_suppressed(rt):
-            await self._speak_file(rt, row, sound, draft.tone, endpoint, timing)
+        with self.client.automatic_read():
+            if endpoint.model == FLASH_MODEL:
+                await self._deliver_flash(rt, draft, sound, endpoint, timing)
+                return
+            row = await self._present_say(rt, draft)
+            if row and not self._sound_suppressed(rt):
+                await self._speak_file(rt, row, sound, draft.tone, endpoint, timing)
 
     async def _deliver_flash(
         self, rt: ActiveRound, draft: ReplyDraft, text: str, endpoint: Endpoint, timing: TtsTiming,
@@ -222,7 +223,7 @@ class SegmentDelivery:
             await self.events.emit("playback.error", message_id=message_id, error=error_text)
 
     async def _tts_error(self, rt: ActiveRound, message_id: str, exc: Exception) -> None:
-        if self._sound_suppressed(rt):
+        if isinstance(exc, ReadAloudDisabled) or self._sound_suppressed(rt):
             return
         message = str(exc)[:160] if isinstance(exc, ModelError) else f"语音合成失败（{type(exc).__name__}）"
         log.info("TTS 失败：%s", message)

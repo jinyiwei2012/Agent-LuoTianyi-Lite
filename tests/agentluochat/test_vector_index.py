@@ -1,10 +1,13 @@
 """移动向量索引的用户可见排序、生命周期和跨平台召回行为。"""
+import asyncio
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 import numpy as np
 import pytest
 
+from agentluo_lite.infrastructure.models.client import ModelError
 from agentluo_lite.infrastructure.storage.vector_index import ChromaVectorIndex, SQLiteVectorIndex
 from tests.agentluochat.conftest import configure_one_key, make_core
 
@@ -30,8 +33,11 @@ def test_exact_cosine_global_top_across_blocks_and_restart(tmp_path):
     assert reopened.count(generation) == len(ids) - 1
     current = reopened.reset("memory_a")
     assert reopened.count(current) == 0
-    with pytest.raises(ValueError, match="代次"):
+    assert reopened.query(generation, query.tolist(), 1) == [ids[-1]]
+    reopened.prune(current)
+    with pytest.raises(sqlite3.OperationalError):
         reopened.query(generation, query.tolist(), 1)
+    assert reopened.count(current) == 0
 
 
 def test_index_rejects_invalid_vectors_and_damaged_storage(tmp_path):
@@ -100,5 +106,84 @@ async def test_damaged_mobile_index_never_degrades_to_keyword_only(paths, backen
         assert (await core.memory_status())["state"] == "corrupt"
         await core.memory.build_index()
         assert (await core.memory.recall("紫藤花")).available
+    finally:
+        await core.shutdown()
+
+
+@pytest.mark.parametrize("factory", [ChromaVectorIndex, SQLiteVectorIndex])
+async def test_unreadable_index_pointer_preserves_published_generation(paths, backend, factory, monkeypatch):
+    core = make_core(paths, backend, index_factory=factory)
+    try:
+        await configure_one_key(core)
+        await core.set_recall_enabled(True)
+        item, _ = await core.memory.write_item(kind="chat", source_type="manual", source_id="a", content="蓝莓酸奶")
+        previous = await core.memory.build_index()
+        backend.requests.clear()
+        read_text = Path.read_text
+
+        def deny_pointer(path, *args, **kwargs):
+            if path == core.memory._meta_file:
+                raise PermissionError("暂时不能读取")
+            return read_text(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_text", deny_pointer)
+            assert (await core.memory_status())["state"] == "error"
+            with pytest.raises(ModelError, match="暂时无法读取"):
+                await core.memory.build_index()
+        assert not backend.requests
+        assert (await core.memory_status())["index"] == previous
+        assert [row.id for row in (await core.memory.recall("蓝莓")).items] == [item]
+    finally:
+        await core.shutdown()
+
+
+@pytest.mark.parametrize("factory", [ChromaVectorIndex, SQLiteVectorIndex])
+async def test_failed_cancelled_or_unpublished_rebuild_keeps_verified_index(paths, backend, factory, monkeypatch):
+    core = make_core(paths, backend, index_factory=factory)
+    try:
+        await configure_one_key(core)
+        await core.set_recall_enabled(True)
+        item_id, _ = await core.memory.write_item(kind="chat", source_type="manual", source_id="a", content="蓝莓酸奶")
+        first = await core.memory.build_index()
+        await core.memory.write_item(kind="chat", source_type="manual", source_id="b", content="新材料")
+
+        async def check_original():
+            status = await core.memory_status()
+            assert status["state"] == "ready" and status["index"] == first
+            assert status["indexed_chunks"] == 1 and status["pending_chunks"] == 1
+            assert item_id in [row.id for row in (await core.memory.recall("蓝莓")).items]
+
+        backend.fail_embed = True
+        with pytest.raises(ModelError):
+            await core.memory.build_index()
+        backend.fail_embed = False
+        await check_original()
+
+        cancel = asyncio.Event()
+        with pytest.raises(asyncio.CancelledError):
+            await core.memory.build_index(
+                cancel_event=cancel,
+                progress=lambda state: cancel.set() if state["processed"] else None,
+            )
+        await check_original()
+
+        def fail_publish(meta):
+            raise OSError("模拟发布索引元数据失败")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(core.memory, "_write_meta", fail_publish)
+            with pytest.raises(ModelError):
+                await core.memory.build_index()
+        await check_original()
+        await core.shutdown()
+        core = make_core(paths, backend, index_factory=factory)
+        await check_original()
+        second = await core.memory.build_index()
+        assert second["collection"] != first["collection"] and second["total_chunks"] == 2
+        await core.shutdown()
+        core = make_core(paths, backend, index_factory=factory)
+        assert (await core.memory_status())["indexed_chunks"] == 2
+        assert (await core.memory.recall("蓝莓")).available
     finally:
         await core.shutdown()

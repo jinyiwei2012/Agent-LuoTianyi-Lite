@@ -12,7 +12,7 @@ from typing import Any, Callable, Iterable, Sequence
 
 from agentluo_lite.infrastructure.lifecycle import run_settled
 from agentluo_lite.infrastructure.models.client import ModelClient, ModelError, ModelNotReady
-from agentluo_lite.infrastructure.models.config import ModelConfigService
+from agentluo_lite.infrastructure.models.config import Endpoint, ModelConfigService
 from agentluo_lite.infrastructure.platform.paths import ProfilePaths, write_json_atomic
 from agentluo_lite.infrastructure.storage.chat_db import ChatDB
 from agentluo_lite.infrastructure.storage.chunks import CHUNKER_VERSION, TOKENIZER_VERSION, split_content, tokenize
@@ -105,6 +105,7 @@ class MemoryService:
         self._index = (index_factory or ChromaVectorIndex)(self.index_root)
         self._build_lock = asyncio.Lock()
         self._build_running = False
+        self._deletions = 0
         self._workers: set[asyncio.Future] = set()
         self._build_progress: dict[str, Any] = {"status": "idle", "processed": 0, "total": 0, "error": ""}
 
@@ -144,14 +145,17 @@ class MemoryService:
         return self._config_hash_for(self._embedding_cfg())
 
     def _read_meta(self) -> dict[str, Any]:
-        if not self._meta_file.is_file():
-            return {}
         try:
             data = json.loads(self._meta_file.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data:
                 return data
-        except (OSError, ValueError) as exc:
+        except FileNotFoundError:
+            return {}
+        except OSError as exc:
             log.warning("读取个人索引元数据失败：%s", type(exc).__name__)
+            return {"status": "unreadable"}
+        except ValueError as exc:
+            log.warning("解析个人索引元数据失败：%s", type(exc).__name__)
         return {"status": "corrupt"}
 
     def _write_meta(self, meta: dict[str, Any]) -> None:
@@ -184,6 +188,8 @@ class MemoryService:
             return {**base, "state": "building", "reason": "索引正在建立中"}
         if not meta:
             return {**base, "state": "unbuilt", "reason": "尚未建立个人记忆索引，需要确认后建立"}
+        if meta.get("status") == "unreadable":
+            return {**base, "state": "error", "reason": "暂时无法读取个人索引元数据，请检查权限后重试"}
         if meta.get("status") == "corrupt":
             return {**base, "state": "corrupt", "reason": "个人向量索引损坏，需要重新建立"}
         if meta.get("status") == "building":
@@ -332,16 +338,16 @@ class MemoryService:
         *,
         progress: Callable[[dict[str, Any]], Any] | None = None,
         cancel_event: asyncio.Event | None = None,
+        endpoint: Endpoint | None = None,
     ) -> dict[str, Any]:
         """用户确认后建立索引：稳定快照 → 嵌入/写入新集合 → 补齐新增 → 核验 → 切换元数据。"""
-        if not self.config.endpoint("embedding").ready:
+        endpoint = endpoint or self.config.endpoint("embedding")
+        if not endpoint.ready:
             raise ModelNotReady("文本向量化未就绪，无法建立索引")
         async with self._build_lock:
             self._build_running = True
             try:
-                endpoint = self.config.endpoint("embedding")
-                if not endpoint.ready:
-                    raise ModelNotReady(f"文本向量化未就绪：{endpoint.reason}")
+                self.client.check_binding(endpoint)
                 return await self._build_index_locked(
                     progress=progress, cancel_event=cancel_event, endpoint=endpoint
                 )
@@ -353,7 +359,7 @@ class MemoryService:
         *,
         progress: Callable[[dict[str, Any]], Any] | None,
         cancel_event: asyncio.Event | None,
-        endpoint: Any,
+        endpoint: Endpoint,
     ) -> dict[str, Any]:
         cfg = self._embedding_cfg()
         config_hash = self._config_hash_for(cfg)
@@ -371,9 +377,24 @@ class MemoryService:
             "processed": 0,
             "total": 0,
         }
-        self._write_meta(meta)
+        # index_meta.json 是唯一的发布指针。已有可用代次时，进度只保存在本次任务中。
+        previous = self._read_meta()
+        if previous.get("status") == "unreadable":
+            # 无法确定哪一代正在使用时，不能覆盖发布指针，也不能清理任何集合。
+            raise ModelError("暂时无法读取个人索引元数据，请检查权限后重试")
+        active = previous.get("collection") if previous.get("status") == "ready" else None
+        if not isinstance(active, str) or not active:
+            active = None
+            self._write_meta(meta)
         self._build_progress = {"status": "building", "processed": 0, "total": 0, "error": ""}
         processed_ids: set[str] = set()
+        deletions = self._deletions
+
+        def check_snapshot() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError
+            if deletions != self._deletions:
+                raise ModelError("构建期间有记忆被删除，已停止使用旧快照，请重新确认建立索引")
 
         def emit(processed: int, total: int, phase: str) -> None:
             self._build_progress = {
@@ -393,10 +414,9 @@ class MemoryService:
             emit(0, total, "snapshot")
 
             async def embed_batch(batch: list[dict[str, Any]], phase: str) -> None:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise asyncio.CancelledError
+                check_snapshot()
                 texts = [str(c["chunk_text"]) for c in batch]
-                vectors = await self.client.embed(texts, endpoint=endpoint)
+                vectors = await self.client.embed(texts, endpoint=endpoint, confirmed=True)
                 if len(vectors) != len(batch):
                     raise ModelError("embedding 返回数量与待处理分片不一致")
                 for chunk, vector in zip(batch, vectors):
@@ -431,8 +451,8 @@ class MemoryService:
             count = await self._run_settled(self._index.count, collection_name)
             if count != len(final_ids):
                 raise ModelError("向量索引核验失败：数量与正本不一致")
-            if cancel_event is not None and cancel_event.is_set():
-                raise asyncio.CancelledError
+            check_snapshot()
+            self.client.check_binding(endpoint)
             ready_meta = {
                 **meta,
                 "status": "ready",
@@ -443,6 +463,7 @@ class MemoryService:
                 "error": "",
             }
             self._write_meta(ready_meta)
+            active = collection_name
             self._build_progress = {
                 "status": "ready", "processed": len(processed_ids), "total": len(final_ids), "error": "",
             }
@@ -453,13 +474,15 @@ class MemoryService:
                     pass
             return ready_meta
         except asyncio.CancelledError:
-            self._write_meta({**meta, "status": "error", "error": "索引建立被中断（退出/取消），需要重新确认建立"})
+            if active is None:
+                self._write_meta({**meta, "status": "error", "error": "索引建立被中断（退出/取消），需要重新确认建立"})
             self._build_progress = {"status": "error", "processed": 0, "total": 0, "error": "索引建立被中断"}
             raise
         except Exception as exc:  # noqa: BLE001
             message = str(exc)[:200] if isinstance(exc, ModelError) else f"索引建立失败（{type(exc).__name__}）"
             log.warning("建立长期回忆索引失败：%s", message)
-            self._write_meta({**meta, "status": "error", "error": message})
+            if active is None:
+                self._write_meta({**meta, "status": "error", "error": message})
             self._build_progress = {"status": "error", "processed": len(processed_ids), "total": 0, "error": message}
             if progress is not None:
                 try:
@@ -467,6 +490,12 @@ class MemoryService:
                 except Exception:  # noqa: BLE001
                     pass
             raise ModelError(message) from exc
+        finally:
+            # 工作线程已结算。清理失败不应撤销已发布代次，下一次显式重建仍会清理。
+            try:
+                await self._run_settled(self._index.prune, active)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("清理未使用的向量索引失败：%s", type(exc).__name__)
 
     def reset_orphaned_build(self) -> bool:
         """把没有活动任务的持久化 building 标记改为可重试的错误状态。"""
@@ -622,12 +651,27 @@ class MemoryService:
             for item in items
         ]
 
-    async def _rerank_items(self, text: str, items: list[RecallItem]) -> list[RecallItem]:
+    async def _rerank_items(self, text: str, items: list[RecallItem], endpoint: Endpoint) -> list[RecallItem]:
         documents = self._rerank_documents(items)
-        reranked = await self.client.rerank(text, documents, top_n=len(documents))
+        reranked = await self.client.rerank(text, documents, top_n=len(documents), endpoint=endpoint)
         if len(reranked) != len(documents):
             raise ModelError("重排返回条目不完整")
         return [items[index] for index, _score in reranked]
+
+    def revalidate(self, result: RecallResult) -> RecallResult:
+        """重排、点歌等异步步骤后，撤权和已从正本移除的材料即刻生效。"""
+        if not result.available:
+            return result
+        if not self.config.settings.get("memory.recall_enabled", False):
+            return RecallResult(available=False, reason="长期回忆未启用")
+        current = []
+        for item in result.items:
+            row = self.db.get_item(item.id)
+            if row and not row["history_only"] and all(
+                row.get(field) == getattr(item, field) for field in ("kind", "speaker", "title", "content", "occurred_at")
+            ):
+                current.append(item)
+        return RecallResult(items=current, available=True, truncated=result.truncated)
 
     @staticmethod
     def _select_within_budget(ordered: list[RecallItem]) -> tuple[list[RecallItem], bool]:
@@ -660,11 +704,13 @@ class MemoryService:
         exclude_rounds = {str(v) for v in exclude_round_ids if v}
         exclude_set = {str(v) for v in exclude_texts if v}
         meta = self._read_meta()
+        embedding = self.config.endpoint("embedding")
+        rerank = self.config.endpoint("rerank")
         try:
             chunks = await self._run_settled(self.db.all_chunks)
             if not chunks:
                 return RecallResult(available=True)
-            query_vec = (await self.client.embed([text]))[0]
+            query_vec = (await self.client.embed([text], endpoint=embedding))[0]
             chunk_by_id, allowed = self._chunk_allowed(chunks, exclude_rounds, exclude_set)
             vector_rank = await self._vector_rank(
                 query_vec, meta, chunks, chunk_by_id, allowed, limit=limit
@@ -677,9 +723,9 @@ class MemoryService:
                 return RecallResult(available=True)
             candidates = self._ranked_candidates(fused, sources)
             expanded = self._expand_round_pairs(candidates, limit)
-            ordered = await self._rerank_items(text, expanded)
+            ordered = await self._rerank_items(text, expanded, rerank)
             selected, truncated = self._select_within_budget(ordered)
-            return RecallResult(items=selected, available=True, truncated=truncated)
+            return self.revalidate(RecallResult(items=selected, available=True, truncated=truncated))
         except IndexCorrupt as exc:
             log.warning("长期回忆检索时检测到索引损坏：%s", exc)
             if meta == self._read_meta():
@@ -699,6 +745,7 @@ class MemoryService:
         chunk_ids = [str(r["id"]) for r in self.db.query("SELECT id FROM memory_chunks WHERE memory_id=?", (item_id,))]
         if not self.db.delete_item(item_id):
             return False
+        self._deletions += 1
         meta = self._read_meta()
         if meta.get("status") == "ready" and meta.get("config_hash") == self._config_hash():
             try:

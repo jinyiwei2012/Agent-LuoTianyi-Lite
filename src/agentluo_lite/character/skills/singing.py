@@ -10,13 +10,14 @@ from typing import Any
 from agentluo_lite.infrastructure.models.client import ModelClient
 from agentluo_lite.character.cognition.prompts import PromptLibrary
 from agentluo_lite.character.cognition.reply_text import SingingSegment
-from agentluo_lite.infrastructure.models.config import ModelConfigService
+from agentluo_lite.infrastructure.models.config import Endpoint, ModelConfigService
 from agentluo_lite.infrastructure.storage.chat_db import ChatDB
 from agentluo_lite.infrastructure.textutil import strip_code_fence
 
 log = logging.getLogger(__name__)
 
 _DIRECT_SING = re.compile(r"^[/／]唱\s*(.+)$")
+_SINGING_HINT = re.compile(r"[唱歌曲]|[来点放听]\s*(?:一|1)?\s*首(?!饰)")
 _NAMED_SING = re.compile(r"^(?:点歌|唱一首|唱首歌|唱)\s*[：: ]?\s*(.+)$")
 _MIXED_REQUEST = re.compile(r"[，,。！？？；;\n\r]|算了|不用|别唱|不要唱|不唱|取消|先聊|不过|然后|但是|还是别|再聊")
 
@@ -217,7 +218,7 @@ class SingingService:
             parts.append(f"《{entry.get('name')}》简介：{intro}" + (f"\n歌词节选：{lyrics}" if lyrics else ""))
         return "【固定歌曲资料（仅供参考，不代表能唱）】\n" + "\n\n".join(parts)
 
-    async def prepare(self, user_text: str) -> SingingPlan | None:
+    async def prepare(self, user_text: str, *, endpoint: Endpoint | None = None) -> SingingPlan | None:
         text = (user_text or "").strip()
         if not text:
             return None
@@ -241,11 +242,12 @@ class SingingService:
             # 其余自然说法交给功能模型判断意图，避免把“开心的歌”“吧”当歌名。
             if not songs or self._matches_knowledge_only(name):
                 return self._no_match_plan(name)
-        if "唱" not in text and "歌" not in text and "曲" not in text:
+        if not _SINGING_HINT.search(text):
             return None
         if not songs:
             return SingingPlan(None, json.dumps({"kind": "no_sing", "capability_catalog": [], "note": "固定可唱曲库为空，不能演唱任何歌曲，也不要承诺学习或下载。"}, ensure_ascii=False), kind="no_sing")
-        if not self.config.endpoint("function").ready:
+        endpoint = endpoint or self.config.endpoint("function")
+        if not endpoint.ready:
             return None
         catalog = self._catalog_payload(songs)
         planning_context = json.dumps(
@@ -255,7 +257,8 @@ class SingingService:
         try:
             prompt = self.prompts.render("singing_selection_agentluo", planning_context=planning_context)
             answer = await self.client.chat(
-                "function", [{"role": "user", "content": prompt}], json_mode=True, temperature=0.2, max_tokens=300
+                "function", [{"role": "user", "content": prompt}], json_mode=True, temperature=0.2, max_tokens=300,
+                endpoint=endpoint,
             )
             data = json.loads(strip_code_fence(answer))
         except Exception as exc:  # noqa: BLE001
