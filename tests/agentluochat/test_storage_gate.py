@@ -110,7 +110,7 @@ def test_import_memory_idempotent_false_is_not_counted(tmp_path, monkeypatch) ->
 # ---------- G1-11: clear verification on restore/import ----------
 
 
-def test_restore_clears_verification_only_in_restored_settings(tmp_path) -> None:
+def test_legacy_restore_clears_verification_only_in_restored_settings(tmp_path, monkeypatch) -> None:
     source = _make_profile(
         tmp_path, "source",
         {
@@ -120,7 +120,10 @@ def test_restore_clears_verification_only_in_restored_settings(tmp_path) -> None
         },
     )
     backup = tmp_path / "verified.zip"
-    package_lite_backup(snapshot_lite_backup(source), backup)
+    # 旧包保存了来源设备的验证结果，新版导出也会移除这些字段。
+    with monkeypatch.context() as patch:
+        patch.setattr("agentluo_lite.infrastructure.storage.archive.portable_settings", lambda settings: settings)
+        package_lite_backup(snapshot_lite_backup(source), backup)
     original_bytes = backup.read_bytes()
     loaded = inspect_lite_backup(backup)
     original_settings_bytes = loaded["members"]["settings.json"]

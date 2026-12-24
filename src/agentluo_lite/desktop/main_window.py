@@ -331,6 +331,15 @@ class MainWindow(QMainWindow):
                 log.exception("ready 后动作失败")
         self._pending_after_ready.clear()
         if not self.smoke_mode:
+            profile = boot.get("profile") or {}
+            notice = f"credential_migration/{profile.get('version')}"
+            if profile.get("migrated_credentials") and not self.ui_state.value(notice, False, type=bool):
+                QMessageBox.information(
+                    self, "已为旧恢复档隔离模型凭据",
+                    "聊天、记忆和偏好已保留。此档案不再使用安装目录原有的密钥和音色绑定。"
+                    "请在设置中重新配置模型，并按需开启朗读、主动发言和长期回忆。",
+                )
+                self.ui_state.setValue(notice, True)
             QTimer.singleShot(300, self._maybe_first_run)
 
     def _on_failed(self, message: str) -> None:

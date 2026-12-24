@@ -121,16 +121,23 @@ class InstallPaths:
         return ProfilePaths(version=version, directory=self.profiles / version).ensure()
 
     def active_version(self) -> str | None:
-        if not self.current_file.is_file():
-            return None
         try:
             value = self.current_file.read_text(encoding="utf-8").strip()
-        except OSError:
-            return None
-        if not value or not _VERSION_RE.match(value):
-            return None
+        except FileNotFoundError:
+            try:
+                if not any(self.profiles.iterdir()):
+                    return None
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise PathError("无法检查已有档案，请检查 data/profiles 的读取权限") from exc
+            raise PathError("已有档案但 data/current 缺失，请核对 data/profiles 并恢复原档案标记") from None
+        except (OSError, UnicodeError) as exc:
+            raise PathError("无法读取 data/current，请检查权限或恢复原档案标记") from exc
+        if not _VERSION_RE.fullmatch(value):
+            raise PathError("data/current 内容无效，请核对 data/profiles 并恢复原档案标记")
         if not (self.profiles / value).is_dir():
-            return None
+            raise PathError("data/current 指向的档案目录不可用，请检查 data/profiles 并恢复原目录")
         return value
 
     def active_profile(self) -> ProfilePaths:
@@ -149,10 +156,19 @@ class InstallPaths:
 
     def create_profile(self, version: str | None = None, *, activate: bool = True) -> ProfilePaths:
         version = self.validate_version(version or self.new_version())
-        profile = self.profile(version)
+        profile = ProfilePaths(version=version, directory=self.profiles / version)
+        # 只清理本次独占创建的空目录。指针写成功后即使初始化中断，下次仍可继续。
+        profile.directory.mkdir(parents=True, exist_ok=False)
         if activate:
-            self.switch_current(version)
-        return profile
+            try:
+                self.switch_current(version)
+            except OSError:
+                try:
+                    self.current_file.lstat()
+                except FileNotFoundError:
+                    profile.directory.rmdir()
+                raise
+        return profile.ensure()
 
     def cache_dir(self, version: str, kind: str) -> Path:
         path = self.cache / self.validate_version(version) / kind

@@ -100,24 +100,47 @@ class SecretStore:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / "secrets.json"
         self._data: dict[str, Any] = {}
+        self._unreadable = False
+        self._missing = False
         self._load()
 
+    def for_profile(self, version: str) -> "SecretStore":
+        return SecretStore(self.directory / version, protector=self._protector)
+
     def _load(self) -> None:
-        if not self.path.is_file():
-            self._data = {}
-            return
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            self._data = raw if isinstance(raw, dict) else {}
+            if not isinstance(raw, dict) or any(not isinstance(entry, dict) for entry in raw.values()):
+                raise ValueError("密钥文件格式错误")
+            self._data = raw
+        except FileNotFoundError:
+            self._missing = True
+            return
         except (OSError, ValueError):
-            self._data = {}
+            # 离线功能仍然可用，禁止后续操作用空字典覆盖已有密钥。
+            self._unreadable = True
 
-    def _save(self) -> None:
+    def _require_readable(self) -> None:
+        if self._unreadable:
+            raise SecretDecryptError("无法读取密钥文件，已禁止覆盖。请检查文件和权限后重启")
+
+    def _save(self, data: dict[str, Any]) -> None:
+        self._require_readable()
+        if self._missing:
+            try:
+                self.path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                self._unreadable = True
+                raise SecretError("密钥文件已在外部恢复，请重启后再保存")
         self.directory.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(self.path.name + ".tmp-" + secrets.token_hex(4))
         try:
-            tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(tmp, self.path)
+            self._data = data
+            self._missing = False
         finally:
             if tmp.exists():
                 try:
@@ -126,6 +149,7 @@ class SecretStore:
                     pass
 
     def save(self, purpose: str, api_key: str, base_url: str) -> None:
+        self._require_readable()
         key = str(api_key or "").strip()
         url = normalize_url(base_url)
         if not key:
@@ -134,21 +158,20 @@ class SecretStore:
             raise SecretError("保存密钥前必须填写服务地址")
         raw = key.encode("utf-8")
         blob = (self._protector.seal(purpose, url, raw) if self._protector else dpapi_protect(raw))
-        self._data[purpose] = {
+        entry = {
             "blob": base64.b64encode(blob).decode("ascii"),
             "url": url,
             "updated_at": now_iso(),
         }
-        self._save()
+        self._save({**self._data, purpose: entry})
 
     def delete(self, purpose: str) -> None:
+        self._require_readable()
         if purpose in self._data:
-            del self._data[purpose]
-            self._save()
+            self._save({k: v for k, v in self._data.items() if k != purpose})
 
     def clear(self) -> None:
-        self._data = {}
-        self._save()
+        self._save({})
 
     def has(self, purpose: str) -> bool:
         return purpose in self._data
@@ -158,6 +181,7 @@ class SecretStore:
         return str(entry.get("url") or "") if isinstance(entry, dict) else ""
 
     def load(self, purpose: str, base_url: str) -> str | None:
+        self._require_readable()
         entry = self._data.get(purpose)
         if not isinstance(entry, dict):
             return None

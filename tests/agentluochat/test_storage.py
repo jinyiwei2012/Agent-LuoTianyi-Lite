@@ -519,7 +519,9 @@ def test_restore_constructor_failure_closes_chat_db_and_keeps_archive(tmp_path, 
     assert zip_path.read_bytes() == original_zip
     # 已关闭的连接不再锁住新档案文件；不再携带任何验证状态
     profile.chat_db.replace(profile.directory / "chat-moved.sqlite")
-    assert json.loads(profile.settings_file.read_text(encoding="utf-8")) == {"verification": {}}
+    restored = json.loads(profile.settings_file.read_text(encoding="utf-8"))
+    assert restored["verification"] == {}
+    assert not restored["tts"]["consent"] and not restored["memory"]["recall_enabled"]
 
 
 def test_import_constructor_failure_closes_chat_db(tmp_path, monkeypatch) -> None:

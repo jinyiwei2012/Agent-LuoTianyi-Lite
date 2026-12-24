@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Any
 
 from agentluo_lite.infrastructure.platform.paths import ProfilePaths, write_json_atomic
-from agentluo_lite.infrastructure.storage.settings_schema import SettingsValidationError, reference_audio_stems, validate_settings
+from agentluo_lite.infrastructure.storage.settings_schema import (
+    SettingsValidationError, portable_settings, reference_audio_stems, validate_settings,
+)
 from agentluo_lite.infrastructure.timeutil import now_iso
 from agentluo_lite.infrastructure.storage.archive_support import (
     LITE_BACKUP_FORMAT,
@@ -88,7 +90,9 @@ def snapshot_lite_backup(profile: ProfilePaths) -> dict[str, Any]:
         _sqlite_snapshot(profile.chat_db, tmp_dir / "chat.sqlite")
         _sqlite_snapshot(profile.memory_db, tmp_dir / "memory.sqlite")
         settings = profile.settings_file.read_bytes() if profile.settings_file.is_file() else b"{}"
-        (tmp_dir / "settings.json").write_bytes(settings)
+        data = _read_json(settings)
+        _validate_lite_settings(data)
+        write_json_atomic(tmp_dir / "settings.json", portable_settings(data))
         media_files: list[tuple[str, Path]] = []
         missing_media_ids: list[str] = []
         seen_media_paths: set[str] = set()
@@ -382,7 +386,7 @@ def restore_lite_backup_into_profile(archive: dict[str, Any], profile: ProfilePa
     settings_target = profile.settings_file.resolve()
     if settings_target.parent != root:
         raise ArchiveError("Lite 备份路径非法")
-    write_json_atomic(profile.settings_file, {**settings, "verification": {}})
+    write_json_atomic(profile.settings_file, portable_settings(settings))
     for name, blob in members.items():
         if name.startswith("media/"):
             _safe_name(name)
@@ -404,6 +408,7 @@ def restore_lite_backup_into_profile(archive: dict[str, Any], profile: ProfilePa
     try:
         chat.close_import()
         chat.set_meta("restored_from_backup", "1")
+        chat.set_meta("credential_scope", "profile")
         chat.set_meta("imported_from_upstream", "0")
     finally:
         try:

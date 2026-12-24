@@ -123,7 +123,8 @@ class ArchiveFlow:
     def _confirm_restore_preview(self, preview: dict[str, Any]) -> None:
         text = self._preview_text(preview) + (
             "\n\n恢复会用备份整档替换当前档案（聊天、记忆正本、动态与已读、头像、偏好与非敏感设置），不会合并；"
-            "当前档案中晚于备份的内容不会出现在新档案里。恢复需要重新确认建立长期回忆索引；不会恢复密钥、朗读缓存或索引。\n"
+            "当前档案中晚于备份的内容不会出现在新档案里。即使在本机恢复，也要重新配置模型密钥和音色，"
+            "按需重新授权朗读、主动发言和长期回忆，确认后重建索引。不会恢复朗读缓存。\n"
             "恢复失败会保留当前档案。确认整档替换吗？"
         )
         if QMessageBox.warning(self.window, "确认整档恢复", text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
@@ -136,7 +137,7 @@ class ArchiveFlow:
             if payload and payload.get("ok"):
                 value = payload.get("value") or {}
                 QMessageBox.information(self.window, "恢复完成", f"已从备份恢复到新档案：{value.get('profile_version', '')}。\n长期回忆索引需要在设置中确认后重新建立。")
-                self.window.set_status("整档备份已恢复；长期回忆索引需要确认后重建。")
+                self.window.set_status("已恢复。请重新配置模型，并按需授权和重建索引。")
                 self.window._reload_all()
             else:
                 self.window.set_status("恢复失败：" + str((payload or {}).get("error") or ""))

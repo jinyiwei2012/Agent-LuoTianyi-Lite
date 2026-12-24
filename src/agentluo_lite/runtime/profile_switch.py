@@ -8,7 +8,7 @@ from agentluo_lite.infrastructure.lifecycle import (
     CoreError,
     settle_future_ignoring_cancel,
 )
-from agentluo_lite.infrastructure.platform.paths import ProfilePaths
+from agentluo_lite.infrastructure.platform.paths import PathError, ProfilePaths
 from agentluo_lite.infrastructure.timeutil import beijing_date_str
 from agentluo_lite.runtime.profile_services import ProfileServices
 
@@ -119,8 +119,11 @@ async def switch_profile(runtime: Core, new_version: str) -> None:
     try:
         runtime.paths.switch_current(new_version)
     except BaseException as switch_exc:
-        marker_new = runtime.paths.active_version() == new_version
-        if marker_new:
+        try:
+            marker = runtime.paths.active_version()
+        except PathError:
+            marker = None
+        if marker != old_version:
             try:
                 runtime.paths.switch_current(old_version)
             except BaseException as restore_exc:

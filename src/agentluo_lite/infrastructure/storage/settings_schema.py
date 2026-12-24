@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import sys
 from pathlib import Path
@@ -83,6 +84,18 @@ def _reject_secret_fields(value: Any, path: str = "settings") -> None:
 def _validate_reference_name(name: Any, label: str, allowed: set[str]) -> None:
     if not isinstance(name, str) or _REFERENCE_SAFE_RE.fullmatch(name) is None or name not in allowed:
         raise SettingsValidationError(f"{label}不在随包参考音频白名单内")
+
+
+def portable_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    """整档备份与恢复只迁移普通偏好，不能携带设备绑定和运行授权。"""
+    result = copy.deepcopy(settings)
+    result["verification"] = {}
+    result["one_key"] = {"workspace_id": ""}
+    result.setdefault("models", {}).setdefault("tts", {})["base_url"] = ""
+    result.setdefault("tts", {}).update(auto_read=False, consent=False, enrollment=False)
+    result.setdefault("ui", {})["proactive_enabled"] = False
+    result.setdefault("memory", {})["recall_enabled"] = False
+    return result
 
 
 def validate_settings(settings: Any, *, reference_stems: set[str]) -> None:

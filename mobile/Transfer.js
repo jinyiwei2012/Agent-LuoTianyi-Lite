@@ -74,7 +74,7 @@ export default function Transfer({dark,snapshot,notify,refresh,close,initial}){
         {!!preview.exported_at && line('导出时间 '+preview.exported_at)}
         {(preview.warnings||[]).map((w,i)=><View key={i}>{line(String(w))}</View>)}
         {preview.kind==='lite'?<>
-          {line('恢复会替换当前整份档案，不合并。请先保留当前备份。模型密钥、音色绑定和索引不会从来源设备迁移。')}
+          {line('恢复会替换当前整份档案，请先备份。即使在本机恢复，也要重新配置模型密钥和音色，按需重新授权朗读、主动发言和长期回忆，确认后重建索引。')}
           {button('确认替换当前档案',confirm,true)}
         </>:<>
           {line('仅能向空档案导入一次。旧通话为只读记录，已有动态不会触发追评。')}

@@ -425,7 +425,11 @@ async def test_lite_backup_restore_roundtrip_and_bad_archive(paths, backend, tmp
         assert "备份前的消息" in memories
         # 恢复不触发任何模型调用
         assert len([r for r in backend.requests if "SpeechSynthesizer" in r["url"]]) == tts_calls
-        # 新档案尚无索引：需要用户确认重建；不自动向量化
+        # 即使同机恢复，也要重新配置和授权。仍需另行确认重建。
+        assert (await core.memory_status())["state"] == "disabled"
+        assert not core.config.endpoint("chat").ready
+        await configure_one_key(core)
+        await core.set_recall_enabled(True)
         status = await core.memory_status()
         assert status["state"] == "unbuilt" and "确认" in status["reason"]
         assert len([r for r in backend.requests if r["url"].endswith("/embeddings")]) == embed_calls_before

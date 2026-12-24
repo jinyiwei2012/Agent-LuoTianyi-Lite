@@ -31,7 +31,7 @@ from agentluo_lite.infrastructure.lifecycle import (
     wait_future_settled,
 )
 from agentluo_lite.infrastructure.models.client import ModelError, ModelNotReady
-from agentluo_lite.infrastructure.models.config import PURPOSES, SettingsStore
+from agentluo_lite.infrastructure.models.config import PURPOSES
 from agentluo_lite.infrastructure.platform.paths import InstallPaths, ProfilePaths
 from agentluo_lite.infrastructure.platform.secrets import SecretStore
 from agentluo_lite.infrastructure.storage.archive import (
@@ -458,6 +458,7 @@ class Core:
             "active_round": self.chat.active_round,
             "profile": {
                 "version": self.profile.version,
+                "migrated_credentials": self.chat_db.get_meta("credential_scope") == "migrated",
                 "import_available": self.chat_db.import_available() and not self.chat_db.has_personal_data(),
             },
             "paths": {
@@ -1079,21 +1080,14 @@ class Core:
         if tmp_dir:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    def _restore_backup(self, loaded: dict[str, Any], profile: ProfilePaths) -> None:
-        restore_lite_backup_into_profile(loaded, profile)
-        if self.restored_secret_factory is not None:
-            # 仅在候选档案首次落盘时撤销来源设备的授权，重启后保留本机新授权。
-            SettingsStore(profile.settings_file).update({
-                "one_key": {"workspace_id": ""},
-                "models": {"tts": {"base_url": ""}},
-                "tts": {"auto_read": False, "consent": False, "enrollment": False},
-                "memory": {"recall_enabled": False},
-                "ui": {"proactive_enabled": False},
-            })
-
     async def _commit_archive_profile(self, *, kind: str, loaded: dict[str, Any], writer) -> dict[str, Any]:
         new_version = self.paths.new_version()
-        new_profile = self.paths.profile(new_version)
+        # 即使代号碰撞，也不能复用旧档的凭据、音色或在失败清理时删除旧档。
+        if any((root / new_version).exists() for root in (
+            self.paths.secrets_dir, self.paths.data / "voices", self.paths.indexes, self.paths.cache,
+        )):
+            raise ArchiveError("目标档案版本已存在，请重新预览后重试")
+        new_profile = self.paths.create_profile(new_version, activate=False)
         try:
             writer_result = await run_settled(writer, new_profile)
             result: dict[str, Any] = {
@@ -1117,7 +1111,7 @@ class Core:
             await switch_profile(self, new_version)
             return result
         except BaseException:
-            if self.paths.active_version() != new_version:
+            if not self._lifecycle.sealed and self.paths.active_version() != new_version:
                 shutil.rmtree(new_profile.directory, ignore_errors=True)
             raise
 
@@ -1163,7 +1157,7 @@ class Core:
                 return await self._commit_archive_profile(
                     kind="lite",
                     loaded=loaded,
-                    writer=lambda profile: self._restore_backup(loaded, profile),
+                    writer=lambda profile: restore_lite_backup_into_profile(loaded, profile),
                 )
             raise ArchiveError("未知的归档类型")
 

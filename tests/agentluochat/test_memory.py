@@ -276,7 +276,7 @@ async def test_profile_swap_during_build_cancels_old_index_without_stale_events(
         assert old_task.done(), "旧索引任务必须在切换前取消并等待结束"
         assert core.memory is not old_memory
         status_after = await core.memory_status()
-        assert status_after["state"] == "unbuilt" and status_after["build_active"] is False
+        assert status_after["state"] == "disabled" and status_after["build_active"] is False
         seen_change = False
         for event in events:
             if event["type"] == "profile.changed":

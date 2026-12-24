@@ -601,7 +601,7 @@ async def test_profile_switch_awaits_old_index_and_chat_shutdown(paths, backend,
         assert result["committed"] is True
         assert result["profile_version"] != old_version
         assert core.paths.active_version() == result["profile_version"]
-        assert (await core.memory_status())["state"] == "unbuilt"
+        assert (await core.memory_status())["state"] == "disabled"
         after_change = False
         for event in events:
             if event["type"] == "profile.changed":

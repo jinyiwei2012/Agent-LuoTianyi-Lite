@@ -58,6 +58,8 @@ async def test_start_build_index_rejects_stale_expected_version_before_reservati
         assert len(backend.requests) == requests_before
         assert not [event for event in events if str(event["type"]).startswith("memory.index_")]
 
+        await configure_one_key(core)
+        await core.set_recall_enabled(True)
         started = await core.start_build_index(expected_profile_version=new_version)
         assert started == {"started": True}
         await _wait_index_done(core)
@@ -113,6 +115,10 @@ async def test_profile_switch_preserves_tray_intent_before_new_chat_driver_start
         # Qt 尚未消费任何新窗口事件；仅切换档案不得产生模型或 TTS 调用
         assert len(backend.requests) == requests_before
 
+        assert not core.config.tts_consent() and not core.config.auto_read()
+        await configure_one_key(core)
+        await core.set_tts_consent(True)
+        await core.set_auto_read(True)
         await core.start()
         tray_touch = await core.touch("头")
         assert tray_touch["sound"] is False
