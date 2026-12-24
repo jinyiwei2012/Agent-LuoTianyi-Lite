@@ -21,7 +21,9 @@ from agentluo_lite.infrastructure.storage.upstream_archive import (
     _PERSONAL,
     _validate_call_metadata,
     _validate_call_session_fields,
+    upstream_context,
 )
+from agentluo_lite.infrastructure.textutil import PROFILE_LIMIT, SUMMARY_INPUT_LIMIT
 from agentluo_lite.infrastructure.timeutil import now_iso
 
 
@@ -104,27 +106,19 @@ def _import_messages(data: dict[str, Any], chat: ChatDB, media_id_map: dict[str,
 
 
 def _import_context(data: dict[str, Any], chat: ChatDB) -> None:
-    # ---------- 上下文摘要与画像 ----------
-    contexts = data.get("contexts") or []
-    summary = ""
-    for ctx in contexts:
-        if isinstance(ctx, dict) and ctx.get("character_id") == "luotianyi":
-            summary = str(ctx.get("context_summary") or "")
-            break
-    if not summary and contexts:
-        first = contexts[0]
-        if isinstance(first, dict):
-            summary = str(first.get("context_summary") or "")
+    # 正本随 chat.sqlite 备份。自动维护只更新下方两张工作表。
+    description, summary = upstream_context(data)
     if summary:
+        chat.set_kv("upstream.summary", summary)
         chat.execute(
             "UPDATE context_state SET summary=?, summary_version=1, summary_covered_seq=0, updated_at=? WHERE id=1",
-            (summary[:8000], now_iso()),
+            (summary[:SUMMARY_INPUT_LIMIT], now_iso()),
         )
-    description = str((data.get("profile") or {}).get("description") or "")
     if description:
+        chat.set_kv("upstream.profile", description)
         chat.execute(
             "UPDATE user_profile SET description=?, version=1, updated_at=? WHERE id=1",
-            (description[:200], now_iso()),
+            (description[:PROFILE_LIMIT], now_iso()),
         )
 
 

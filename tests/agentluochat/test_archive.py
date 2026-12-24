@@ -139,6 +139,65 @@ def package_v2(path: Path, payload: dict, files: dict[str, bytes], *, as_dir: bo
 
 
 @pytest.mark.asyncio
+async def test_original_profile_and_summary_survive_maintenance_and_restore(paths, backend, tmp_path, monkeypatch):
+    payload, files = make_v2_payload()
+    profile = "".join(f"{i:02}" + "文" * 17 + "。" for i in range(10)) + "画像尾标" * 5
+    summary = "摘" * 8000 + "摘要尾标" * 25
+    payload["profile"]["description"] = profile
+    payload["contexts"][0]["context_summary"] = summary
+    source = package_v2(tmp_path / "long.zip", payload, files)
+    originals = {"profile": profile, "summary": summary}
+    core = make_core(paths, backend)
+    try:
+        preview = await core.preview_archive("upstream", str(source))
+        assert any("画像" in w and "220" in w and "200" in w for w in preview["warnings"])
+        assert any("摘要" in w and "8100" in w and "8000" in w for w in preview["warnings"])
+        await core.commit_archive(preview["preview_id"])
+        assert not backend.requests
+        db = core.chat_db
+        assert db.get_imported_context() == originals
+        assert db.get_profile()["description"] == profile[:200]
+        assert db.get_context()["summary"] == summary[:8000]
+        assert "尾标" not in core.maintenance.render_history()
+        replies = iter(["no_update", json.dumps({"add": [{"new": "喜欢小狗", "quote": "喜欢小狗"}],
+                                                "correct": []}), json.dumps({"order": list(range(11))}), "新摘要" * 201])
+        prompts = []
+
+        async def fake_chat(purpose, messages, **kwargs):
+            prompts.append(messages[0]["content"])
+            return next(replies)
+
+        monkeypatch.setattr(core.client, "chat", fake_chat)
+        for i in range(61):
+            db.add_message(id=f"new-{i}", role="user", kind="text", content="我喜欢小狗", model_content="我喜欢小狗",
+                           status="displayed", created_at="2026-03-01T16:30:00+00:00")
+            if i < 4:
+                core.maintenance.note_round_completed()
+                assert not (await core.maintenance.run_cycle())["profile_updated"]
+                assert len(prompts) == int(i == 3)
+            if i == 4:
+                assert (await core.maintenance.run_cycle())["profile_updated"]
+                assert "喜欢小狗" in db.get_profile()["description"]
+                assert len(db.get_profile()["description"]) <= 200
+        assert await core.maintenance.compact_if_needed()
+        assert len(db.get_context()["summary"]) == 600
+        assert len(prompts) == 4 and all("尾标" not in text for text in prompts)
+        assert db.get_imported_context() == originals
+        backup = await core.backup(str(tmp_path / "roundtrip.zip"))
+        preview = await core.preview_archive("lite", backup["path"])
+        await core.commit_archive(preview["preview_id"], confirm_replace=True)
+        assert core.chat_db.get_imported_context() == originals
+    finally:
+        await core.shutdown()
+    reopened = make_core(paths, backend)
+    try:
+        assert reopened.chat_db.get_imported_context() == originals
+        assert "喜欢小狗" in reopened.chat_db.get_profile()["description"]
+    finally:
+        await reopened.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_upstream_preview_import_and_no_models_called(paths, backend, tmp_path) -> None:
     core = make_core(paths, backend)
     try:

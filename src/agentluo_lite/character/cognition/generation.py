@@ -20,7 +20,7 @@ from agentluo_lite.character.skills.singing import SingingSelection, SingingServ
 from agentluo_lite.infrastructure.models.client import ModelClient, ModelNotReady
 from agentluo_lite.infrastructure.models.config import ModelConfigService
 from agentluo_lite.infrastructure.storage.chat_db import ChatDB
-from agentluo_lite.infrastructure.textutil import row_meta
+from agentluo_lite.infrastructure.textutil import PROFILE_LIMIT, row_meta
 from agentluo_lite.infrastructure.timeutil import beijing_now
 
 log = logging.getLogger(__name__)
@@ -114,7 +114,7 @@ class ReplyGenerator:
             character_persona=self.prompts.character_persona,
             speaking_style=self.prompts.speaking_style,
             address_instruction=address_instruction,
-            user_persona=self.db.get_profile().get("description") or "（暂无画像）",
+            user_persona=(self.db.get_profile().get("description") or "（暂无画像）")[:PROFILE_LIMIT],
             preference_context=preference_context,
             extra_knowledge=extra_knowledge or "无",
             singing_context=singing_context,

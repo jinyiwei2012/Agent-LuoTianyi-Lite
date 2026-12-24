@@ -304,6 +304,10 @@ class ChatDB(SQLiteStore):
         )
 
     # ---------- context / profile ----------
+    def get_imported_context(self) -> dict[str, str]:
+        """仅在读取双端原文时调用。旧档无对应记录，不能用滚动摘要冒充原文。"""
+        return {"profile": self.get_kv("upstream.profile"), "summary": self.get_kv("upstream.summary")}
+
     def get_context(self) -> dict[str, Any]:
         return self.query_one("SELECT * FROM context_state WHERE id=1") or {
             "summary": "", "summary_covered_seq": 0, "summary_version": 0

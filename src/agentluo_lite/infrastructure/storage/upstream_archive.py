@@ -23,6 +23,7 @@ from agentluo_lite.infrastructure.storage.archive_support import (
     _time,
     import_preferences,
 )
+from agentluo_lite.infrastructure.textutil import PROFILE_LIMIT, SUMMARY_INPUT_LIMIT
 
 _DYNAMIC_POST_FIELDS = {
     "id", "author_type", "author_id", "owner_user_id", "visibility", "content", "image_refs",
@@ -579,6 +580,14 @@ def _inspect_memories(
     return contents
 
 
+def upstream_context(data: dict[str, Any]) -> tuple[str, str]:
+    """预览与导入采用同一条来源摘要，优先使用天依的上下文。"""
+    contexts = data.get("contexts") or []
+    selected = next((row for row in contexts if row.get("character_id") == "luotianyi"), {})
+    summary = selected.get("context_summary") or (contexts[0].get("context_summary") if contexts else "")
+    return str((data.get("profile") or {}).get("description") or ""), str(summary or "")
+
+
 def inspect_upstream_v2(path: Path) -> dict[str, Any]:
     """只读解析并校验原项目完整 v2 个人归档（仅 scope=all）。"""
     members, _kind = _read_members(path, upstream=True)
@@ -589,6 +598,11 @@ def inspect_upstream_v2(path: Path) -> dict[str, Any]:
     media = _inspect_media(rows["media"], members, warnings)
     conversations = _inspect_conversations(rows["conversations"], envelope["owner"], media["media_ids"])
     _inspect_contexts(rows["contexts"])
+    description, summary = upstream_context(data)
+    for label, text, limit in (("画像", description, PROFILE_LIMIT), ("摘要", summary, SUMMARY_INPUT_LIMIT)):
+        if len(text) > limit:
+            warnings.insert(0, f"{label}共 {len(text)} 字，完整原文保存在档案内。"
+                            f"用于对话和自动更新的副本初始只取前 {limit} 字。")
     missing = _inspect_rounds(rows["chat_rounds"], envelope["owner"], conversations)
     if missing:
         warnings.insert(0, f"备份中有 {missing} 条消息仅保留在轮次记录中，不会恢复为聊天消息。"

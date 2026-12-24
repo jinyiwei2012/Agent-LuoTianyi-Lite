@@ -6,6 +6,10 @@ import json
 import re
 from typing import Any
 
+# 模型上下文的工作文本预算。原项目只读原文不受这两个长度限制。
+PROFILE_LIMIT = 200
+SUMMARY_INPUT_LIMIT = 8000
+
 _FENCE_START = re.compile(r"^```[a-zA-Z]*\s*")
 _FENCE_END = re.compile(r"\s*```$")
 

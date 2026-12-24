@@ -12,12 +12,12 @@ from agentluo_lite.infrastructure.models.client import ModelClient
 from agentluo_lite.character.cognition.prompts import PromptLibrary
 from agentluo_lite.infrastructure.models.config import ModelConfigService
 from agentluo_lite.infrastructure.storage.chat_db import ChatDB
-from agentluo_lite.infrastructure.textutil import row_meta, strip_code_fence
+from agentluo_lite.infrastructure.textutil import PROFILE_LIMIT, SUMMARY_INPUT_LIMIT, row_meta, strip_code_fence
 from agentluo_lite.infrastructure.timeutil import beijing_date_str, local_iso, now_iso
 
 log = logging.getLogger(__name__)
 
-PROFILE_LIMIT = 200
+SUMMARY_OUTPUT_LIMIT = 600
 
 
 def _user_statements(recent: list[str]) -> list[str]:
@@ -148,7 +148,7 @@ class MaintenanceService:
             role = "用户" if row["role"] == "user" else "洛天依"
             lines.append(_render_row(row, role=role, stamp=local_iso(row["created_at"])[:10]))
         parts: list[str] = []
-        summary = str(state.get("summary") or "").strip()
+        summary = str(state.get("summary") or "")[:SUMMARY_INPUT_LIMIT].strip()
         if summary:
             parts.append("【以往总结】\n" + summary)
         if lines:
@@ -176,7 +176,7 @@ class MaintenanceService:
             "summary_prompt",
             forget_conversation_days=10,
             current_date=beijing_date_str(),
-            current_summary=str(state.get("summary") or ""),
+            current_summary=str(state.get("summary") or "")[:SUMMARY_INPUT_LIMIT],
             recent_conversation="\n".join(lines),
         )
         try:
@@ -189,8 +189,7 @@ class MaintenanceService:
         summary = (summary or "").strip()
         if not summary:
             return False
-        if len(summary) > 600:
-            summary = summary[:600]
+        summary = summary[:SUMMARY_OUTPUT_LIMIT]
         covered_seq = int(covered[-1]["seq"])
         with self.chat_db.transaction():
             cursor = self.chat_db.execute(
@@ -204,7 +203,7 @@ class MaintenanceService:
 
     async def update_profile(self, *, force: bool = False) -> str | None:
         state = self.chat_db.get_profile()
-        current = str(state.get("description") or "")
+        current = str(state.get("description") or "")[:PROFILE_LIMIT]
         rows = self.chat_db.query(
             "SELECT * FROM messages WHERE status='displayed' AND history_only=0 AND read_only=0 AND seq > ? AND role IN ('user','assistant') "
             "ORDER BY seq DESC LIMIT 60",
@@ -216,7 +215,8 @@ class MaintenanceService:
         for row in rows:
             role = "用户" if row["role"] == "user" else "角色"
             recent.append(_render_row(row, role=role, stamp=local_iso(row["created_at"])[:10]))
-        history = "更早对话总结" + str(self.chat_db.get_context().get("summary") or "") + "\n最近对话：\n" + "\n".join(recent)
+        summary = str(self.chat_db.get_context().get("summary") or "")[:SUMMARY_INPUT_LIMIT]
+        history = "更早对话总结" + summary + "\n最近对话：\n" + "\n".join(recent)
         prompt = self.prompts.render("user_profile_update_prompt", current_profile=current or "", history=history)
         try:
             response = await self.client.chat(
