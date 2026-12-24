@@ -21,7 +21,7 @@ from agentluo_lite.character.skills.singing import SingingSelection, SingingServ
 from agentluo_lite.infrastructure.events import EventBus
 from agentluo_lite.infrastructure.lifecycle import run_settled
 from agentluo_lite.infrastructure.models.client import ModelClient, ModelError
-from agentluo_lite.infrastructure.models.config import ModelConfigService
+from agentluo_lite.infrastructure.models.config import Endpoint, ModelConfigService
 from agentluo_lite.infrastructure.platform.paths import ProfilePaths
 from agentluo_lite.infrastructure.storage.chat_db import ChatDB
 from agentluo_lite.infrastructure.storage.media import MediaError, MediaStore
@@ -119,8 +119,7 @@ class ChatService:
         if self._started:
             return
         self._started = True
-        if self._begin_round:
-            self._recover_interrupted()
+        self._recover_interrupted()
         self._driver_task = asyncio.create_task(self._driver(), name="chat-driver")
 
     def _cancel_once(self, task: asyncio.Task | None) -> None:
@@ -308,18 +307,23 @@ class ChatService:
 
     # ------------------------------------------------------------------ 对外命令
     def _recover_interrupted(self) -> None:
-        # 只处理本机入库时打过待答标记的消息。系统回收进程时没有退出回调。
+        # 兼容旧版桌面端没有 awaiting_reply 的未完成图片。启动不重发识图请求。
         rows = self.db.query("""SELECT m.* FROM messages m WHERE m.role='user'
-            AND m.read_only=0 AND m.meta_json LIKE '%"awaiting_reply": true%'""")
+            AND m.read_only=0 AND m.history_only=0 AND (m.meta_json LIKE '%"awaiting_reply": true%'
+            OR (m.kind='image' AND m.meta_json LIKE '%"pending"%'))""")
+        live = {item["id"] for item in self._pending}
         for row in rows:
-            meta = row_meta(row)
-            if not meta.pop("awaiting_reply", False):
+            if row["id"] in live:
                 continue
+            meta = row_meta(row)
+            pending = meta.get("image_status") == "pending"
+            if not meta.pop("awaiting_reply", False) and not pending:
+                continue
+            if pending:
+                meta["image_status"] = "failed"
             batch = self.db.messages_for_round(row["round_id"]) if row["round_id"] else []
             if not any(m["role"] == "assistant" for m in batch) and not meta.get("no_reply"):
                 meta.update(unanswered=True, interrupted=True)
-                if meta.get("image_status") == "pending":
-                    meta["image_status"] = "failed"
             self.db.update_message(row["id"], meta_json=json.dumps(meta, ensure_ascii=False))
 
     async def send_text(self, text: str) -> dict[str, Any]:
@@ -349,6 +353,8 @@ class ChatService:
         source = Path(path)
         if not source.is_file():
             raise MediaError("选择的图片文件不存在")
+        # 排队、读取原件和处理识图副本都可能等待，不能把已接纳的图片转交给后来配置的服务。
+        endpoint = self.config.endpoint("image")
         media = self.media
         display_name = original_name or source.name
         async with self._admission_lock:
@@ -380,23 +386,24 @@ class ChatService:
                     meta_json=json.dumps({"image_status": "pending", **({"awaiting_reply": True} if self._begin_round else {})}),
                 )
                 accepted = True
-                await self._accept_input(row, start_image=True)
+                await self._accept_input(row, image_endpoint=endpoint)
                 return {"message_id": message_id, "seq": row["seq"], "media_id": record_id}
             finally:
                 if not accepted:
                     media.delete(record_id)
 
-    async def _accept_input(self, row: dict[str, Any], *, start_image: bool = False) -> None:
+    async def _accept_input(self, row: dict[str, Any], *, image_endpoint: Endpoint | None = None) -> None:
         now = self._clock()
         self._last_input_at = now
         self._typing_active = False
         self._picker_open = False
         self._picker_opened_at = None
-        self._proactive_opportunity = True
+        if image_endpoint is None and self.config.proactive_enabled():
+            self._proactive_opportunity = True
         self._proactive_idle_since = None
         self._pending.append(row)
-        if start_image:
-            task = asyncio.create_task(self._describe_image(row["id"], str(row["media_id"])))
+        if image_endpoint is not None:
+            task = asyncio.create_task(self._describe_image(row["id"], str(row["media_id"]), image_endpoint))
             self._image_tasks[row["id"]] = task
             task.add_done_callback(lambda _t, mid=row["id"]: self._image_task_done(mid))
         try:
@@ -410,14 +417,14 @@ class ChatService:
         self._image_tasks.pop(message_id, None)
         self._wake.set()
 
-    async def _describe_image(self, message_id: str, media_id: str) -> None:
+    async def _describe_image(self, message_id: str, media_id: str, endpoint: Endpoint) -> None:
         if self._exiting:
             return
         row = self.db.get_message(message_id)
         if row is None or self._exiting:
             return
         media = self.media
-        if not self.config.endpoint("image").ready:
+        if not endpoint.ready:
             self._set_image_result(message_id, None, "未配置图片理解模型")
             return
         try:
@@ -425,7 +432,7 @@ class ChatService:
             if self._exiting:
                 return
             prompt = self.prompts.template_text("vision_interaction_prompt")
-            description = (await self.client.describe_image(prompt, data_url, timeout=120.0)).strip()
+            description = (await self.client.describe_image(prompt, data_url, timeout=120.0, endpoint=endpoint)).strip()
             if self._exiting:
                 return
             if not description:
@@ -447,6 +454,8 @@ class ChatService:
         meta["image_status"] = "described" if description else "failed"
         if description:
             meta["image_description"] = description
+            if self.config.proactive_enabled():
+                self._proactive_opportunity = True
         if error:
             meta["image_error"] = error
         model_content = f"[一张图片]:{description}" if description else ""
@@ -846,6 +855,8 @@ class ChatService:
         if row is None:
             return
         meta = row_meta(row)
+        if flags.get("interrupted") and meta.get("image_status") == "pending":
+            meta["image_status"] = "failed"
         for key, value in flags.items():
             meta[key] = value
         self.db.update_message(message_id, meta_json=json.dumps(meta, ensure_ascii=False))
@@ -854,7 +865,7 @@ class ChatService:
             self._emit_nowait("message.updated", message=self.message_view(updated))
 
     def _mark_unanswered(self, message_id: str) -> None:
-        self._set_message_flags(message_id, unanswered=True, interrupted=True)
+        self._set_message_flags(message_id, unanswered=True, interrupted=True, awaiting_reply=False)
 
     def _mark_batch_no_reply(self, message_id: str) -> None:
         self._set_message_flags(message_id, no_reply=True, awaiting_reply=False)

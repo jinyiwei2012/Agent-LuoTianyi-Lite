@@ -223,6 +223,42 @@ async def test_image_save_failure_releases_order_slot_without_dummy_message(path
         await core.shutdown()
 
 
+@pytest.mark.parametrize("stage", ["original", "copy"])
+async def test_image_binding_change_during_local_work_cannot_redirect_photo(paths, backend, tmp_path, stage):
+    core = make_core(paths, backend)
+    photo = _png(tmp_path / "photo.png")
+    if stage == "original":
+        started, release = _gated_image_save(core)
+    else:
+        started, release = threading.Event(), threading.Event()
+        prepare = core.media.image_data_url_for_model
+
+        def gated_copy(media_id):
+            started.set()
+            assert release.wait(5)
+            return prepare(media_id)
+
+        core.media.image_data_url_for_model = gated_copy
+    try:
+        await configure_one_key(core)
+        sending = asyncio.create_task(core.send_image(str(photo)))
+        await wait_until(started.is_set)
+        await core.save_manual_model("image", base_url="https://new.invalid/v1", model="next", api_key="test-only")
+        release.set()
+        accepted = await sending
+        await wait_until(lambda: not core.chat._image_tasks)
+        row = core.chat_db.get_message(accepted["message_id"])
+        assert json.loads(row["meta_json"])["image_status"] == "failed"
+        assert core.media.read_bytes(accepted["media_id"]) == photo.read_bytes()
+        assert not backend.requests
+        await core.send_image(str(photo))
+        await wait_until(lambda: not core.chat._image_tasks)
+        assert len(backend.requests) == 1 and backend.requests[0]["url"].startswith("https://new.invalid/")
+    finally:
+        release.set()
+        await core.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_describe_image_worker_cancel_settled_before_shutdown_closes_db(paths, backend, tmp_path) -> None:
     core = make_core(paths, backend)
@@ -252,7 +288,16 @@ async def test_describe_image_worker_cancel_settled_before_shutdown_closes_db(pa
             row = conn.execute("SELECT meta_json FROM messages WHERE kind='image'").fetchone()
         finally:
             conn.close()
-        assert row is not None and json.loads(row[0])["image_status"] == "pending"
+        assert row is not None and json.loads(row[0])["image_status"] == "failed"
+        reopened = make_core(paths, backend)
+        try:
+            await reopened.start()
+            image = reopened.chat_db.query_one("SELECT meta_json FROM messages WHERE kind='image'")
+            flags = json.loads(image["meta_json"])
+            assert flags["unanswered"] and flags["interrupted"] and flags["image_status"] == "failed"
+            assert not reopened.chat._image_tasks and not backend.requests
+        finally:
+            await reopened.shutdown()
     finally:
         release.set()
         await core.shutdown()

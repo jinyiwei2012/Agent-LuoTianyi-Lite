@@ -21,6 +21,28 @@ async def _wait_idle(core, timeout: float = 8.0) -> None:
 
 
 @pytest.mark.asyncio
+async def test_failed_image_alone_does_not_grant_proactive_turn(paths, backend, tmp_path, monkeypatch):
+    monkeypatch.setattr(chat_module, "WAIT_AFTER_INPUT", 0.02)
+    monkeypatch.setattr(chat_module, "PROACTIVE_IDLE", 0.03)
+    monkeypatch.setattr(chat_module, "PROACTIVE_HALF_LIFE", 0.03)
+    monkeypatch.setattr(chat_module, "PROACTIVE_THRESHOLD", 0.5)
+    core = make_core(paths, backend)
+    try:
+        await configure_one_key(core)
+        await core.set_proactive(True)
+        await core.start()
+        backend.function_responses.append(RuntimeError("vision down"))
+        await core.send_image(str(_png(tmp_path / "failed.png")))
+        await _wait_idle(core)
+        await asyncio.sleep(0.35)
+        assert len(backend.requests) == 1
+        assert not backend.requests[0]["body"].get("stream")
+        assert not core.chat_db.query("SELECT id FROM messages WHERE role='assistant'")
+    finally:
+        await core.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_image_message_describe_original_preserved_and_failed_image_excluded(paths, backend, tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(chat_module, "WAIT_AFTER_INPUT", 0.08)
     core = make_core(paths, backend)

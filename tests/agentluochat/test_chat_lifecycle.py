@@ -113,7 +113,7 @@ async def test_lifecycle_has_unfinished_work_includes_image_tasks(paths, backend
         await configure_one_key(core)
         started = asyncio.Event()
 
-        async def slow_describe(prompt, data_url, timeout=120.0):
+        async def slow_describe(prompt, data_url, *, timeout=120.0, endpoint=None):
             started.set()
             await release.wait()
             return "一张测试图片。"
