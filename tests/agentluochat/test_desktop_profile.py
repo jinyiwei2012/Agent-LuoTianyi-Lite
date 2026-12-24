@@ -303,6 +303,60 @@ def test_memory_dialog_single_live_binds_creation_profile_and_delete_envelope(
     dui._pump(qt_app)
 
 
+def test_moments_marks_only_the_painted_unread_batch(window_factory, qt_app) -> None:
+    window, engine = window_factory(dui.make_boot([], profile_version="A"))
+    window.refresh_moments_badge({"ok": True, "value": {"unread": 2}})
+    engine.calls.clear()
+    window.open_moments()
+    dialog = window.moments_dialog
+    page = {
+        "posts": [{"id": "p", "content": "今天晴天", "created_at": "2026-12-21T10:00:00"}],
+        "unread": 2,
+        "inbox": [
+            {"key": "comment:c", "source_type": "comment", "post_content": "一篇旧帖",
+             "parent_content": "旧帖的评论", "content": "来自旧帖的新回复"},
+            {"key": "post:d", "source_type": "diary", "content": "新的私密日记"},
+        ],
+    }
+    first = engine.take("moments_list")
+    assert first["kwargs"] == {"include_inbox": True}
+    assert not engine.pending("mark_read")
+    engine.respond(first, ok=False)
+    dui._pump(qt_app)
+    assert "加载失败" in dialog.unread_label.text()
+    assert not engine.pending("mark_read")
+    assert "2 条未读" in window.moments_btn.accessibleName()
+
+    # 上一次加载晚到、首帧前关闭，都不能把尚未显示的回应标为已读。
+    dialog.reload()
+    dialog.reload()
+    engine.respond(engine.take("moments_list"), value=page)
+    dui._pump(qt_app)
+    assert not engine.pending("mark_read")
+    engine.respond(engine.take("moments_list"), value=page)
+    dialog.close()
+    dui._pump(qt_app)
+    assert not engine.pending("mark_read")
+
+    window.open_moments()
+    engine.respond(engine.take("moments_list"), value=page)
+    dui._pump(qt_app, 8)
+    assert dialog.inbox.isVisible()
+    for text in ("来自旧帖的新回复", "一篇旧帖", "旧帖的评论", "新的私密日记"):
+        assert text in dialog.inbox.toPlainText()
+    assert len(engine.pending("mark_read")) == 1
+    mark = engine.take("mark_read")
+    assert mark["expected_profile_version"] == "A"
+    assert mark["kwargs"] == {"seen_ids": ["comment:c", "post:d"]}
+    engine.event_received.emit({"type": "moments.updated", "reason": "read"})
+    engine.respond(mark, value={"unread": 0})
+    dui._pump(qt_app)
+    assert window.moments_btn.accessibleName() == "动态"
+    assert dialog.inbox.isVisible()
+    assert not engine.pending("mark_read")
+    assert not any(call["kwargs"].get("include_inbox") for call in engine.pending("moments_list"))
+
+
 def test_moments_publish_survives_query_reload_and_preserves_new_draft(window_factory, qt_app, monkeypatch) -> None:
     window, engine = window_factory(dui.make_boot([], profile_version="A"), show=True)
     engine.calls.clear()

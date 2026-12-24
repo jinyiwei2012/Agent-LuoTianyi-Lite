@@ -42,6 +42,8 @@ class DynamicInteractionRunner:
 
     async def _generate_reply(self, target: dict[str, Any]) -> tuple[bool, str]:
         thread = self.moments.read_thread(target["post_id"], target_kind=target["kind"], target_id=target["target_id"])
+        # 在第一次可能交出控制权的外发前提交状态。取消、断电或重启时，未知结果不能再自动付费。
+        self.moments.mark_reply(target["kind"], target["target_id"], "submitted")
         return await generate_reply(target["kind"], thread, self.config, self.client, self.prompts)
 
     async def run_once(self) -> dict[str, int]:
@@ -72,17 +74,20 @@ class DynamicInteractionRunner:
                         self.moments.mark_reply(kind, target_id, "replied")
                         counts["replied"] += 1
                         continue
-                    should_reply, reply = await self._generate_reply(target)
+                    try:
+                        should_reply, reply = await self._generate_reply(target)
+                    except ModelNotReady:
+                        # chat 在提交前拒绝了该请求（如切到后台），仍可由后续前台检查处理。
+                        self.moments.mark_reply(kind, target_id, "pending")
+                        counts["skipped"] = counts.get("skipped", 0) + 1
+                        continue
                     if not should_reply:
                         self.moments.mark_reply(kind, target_id, "ignored")
                         counts["ignored"] += 1
                         continue
                     parent_id = target_id if kind == "comment" else None
                     await self.moments.publish_agent_reply(post_id=target["post_id"], parent_comment_id=parent_id, content=reply)
-                    self.moments.mark_reply(kind, target_id, "replied")
                     counts["replied"] += 1
-                except ModelNotReady:
-                    counts["skipped"] = counts.get("skipped", 0) + 1
                 except Exception as exc:  # noqa: BLE001
                     log.warning("动态回复失败：%s", type(exc).__name__)
                     self.moments.mark_reply(kind, target_id, "failed", str(exc)[:200])

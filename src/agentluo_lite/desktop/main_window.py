@@ -641,6 +641,9 @@ class MainWindow(QMainWindow):
 
     def _ev_moments_updated(self, event: dict[str, Any]) -> None:
         self.refresh_moments_badge()
+        if event.get("reason") == "read":
+            # 已读只影响角标，保留刚刚显示的回应供用户阅读。
+            return
         if self.moments_dialog is not None and self.moments_dialog.isVisible():
             self.moments_dialog.reload()
 
@@ -952,6 +955,7 @@ class MainWindow(QMainWindow):
 
     def refresh_moments_badge(self, payload: dict[str, Any] | None = None) -> None:
         if payload and payload.get("ok"):
+            self._moments_badge_seq += 1
             unread = int(((payload.get("value") or {}).get("unread") or 0))
             self._set_unread(unread)
             return

@@ -3,7 +3,8 @@ import {ActivityIndicator, Image, Pressable, StyleSheet, Text, TextInput, View} 
 import {invoke} from '../runtime';
 
 const sources = {diary:'天依日记', system_notice:'系统通知', citywalk:'城市漫步', song_learned:'学会新歌'};
-const replies = {pending:'天依稍后会来看', replied:'天依已回复', ignored:'天依选择不回应', failed:'回复生成失败'};
+const replies = {pending:'天依稍后会来看', submitted:'回应结果尚未确认，不会自动重试',
+  replied:'天依已回复', ignored:'天依选择不回应', failed:'回复生成失败'};
 const author = row => ({user:'你',agent:'天依',system:'系统'}[row.author_type] || '未知作者');
 
 export function localTime(raw) {

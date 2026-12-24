@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 REPLY_STATUS = {
     "pending": "等待天依回应",
+    "submitted": "回应结果尚未确认，不会自动重试",
     "replied": "天依已回复",
     "ignored": "天依选择不回应",
     "failed": "回应处理失败",
@@ -80,6 +81,44 @@ class CommentInput(QPlainTextEdit):
             self.send_requested.emit()
             return
         super().keyPressEvent(event)
+
+
+class UnreadInbox(QPlainTextEdit):
+    """独立于原帖分页展示新回应，首帧绘制后才确认这一批。"""
+
+    displayed = Signal(int, object)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setAccessibleName("天依的新回应")
+        self.setReadOnly(True)
+        self.setMaximumHeight(120)
+        self._batch: tuple[int, list[str]] | None = None
+        self.hide()
+
+    def show_batch(self, token: int, entries: list[dict[str, Any]]) -> None:
+        self._batch = None
+        rows = []
+        for entry in entries:
+            source = entry.get("source_type", "")
+            title = "天依的回复" if source == "comment" else _source_label(source)
+            parts = [f"{title} · {_time(entry)}", entry["content"]]
+            if entry.get("post_content"):
+                parts.append("原帖：" + entry["post_content"])
+            if entry.get("parent_content"):
+                parts.append("原评论：" + entry["parent_content"])
+            rows.append("\n".join(parts))
+        self.setPlainText("\n\n".join(rows))
+        if entries:
+            self._batch = (token, [row["key"] for row in entries])
+        self.setVisible(bool(entries))
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._batch is not None and self.isVisible() and not self.window().isMinimized():
+            token, seen_ids = self._batch
+            self._batch = None
+            self.displayed.emit(token, seen_ids)
 
 
 class ElidedLabel(QLabel):
@@ -226,6 +265,9 @@ class MomentsDialog(QDialog):
         self.unread_label.setWordWrap(True)
         self.unread_label.hide()
         root.addWidget(self.unread_label)
+        self.inbox = UnreadInbox()
+        self.inbox.displayed.connect(self._mark_displayed, Qt.ConnectionType.QueuedConnection)
+        root.addWidget(self.inbox)
         body = QHBoxLayout()
         body.setSpacing(12)
         root.addLayout(body, 1)
@@ -321,12 +363,25 @@ class MomentsDialog(QDialog):
             if self._invalidated:
                 self.hide()
             return
-        # 列表实际可见后更新已读位置
-        self.host.call(
-            "mark_read", (), {},
-            lambda payload: self.host.refresh_moments_badge(payload) if self._valid() else None,
-        )
+        self.inbox.hide()
+        self.unread_label.hide()
         self.reload()
+
+    def _mark_displayed(self, token: int, seen_ids: list[str]) -> None:
+        if not self._valid() or token != self._request_seq or not self.inbox.isVisible() or self.isMinimized():
+            return
+
+        def done(payload):
+            if not self._valid() or token != self._request_seq:
+                return
+            if not payload or not payload.get("ok"):
+                self.unread_label.setText("未能更新已读位置，请点击刷新重试。")
+                return
+            self.host.refresh_moments_badge(payload)
+
+        self.host.call(
+            "mark_read", (), {"seen_ids": seen_ids}, done, expected_profile_version=self._creation_version or None,
+        )
 
     def reload(self) -> None:
         self._load_page(None)
@@ -353,9 +408,6 @@ class MomentsDialog(QDialog):
                 return
             value = payload.get("value") or {}
             posts = value.get("posts") or []
-            unread = int(value.get("unread") or 0)
-            self.unread_label.setText(f"{unread} 条天依的新回应")
-            self.unread_label.setVisible(unread > 0)
             self._before = (posts[-1]["created_at"], posts[-1]["id"]) if posts and value.get("has_more") else None
             self.post_list.blockSignals(True)
             if not before:
@@ -383,6 +435,10 @@ class MomentsDialog(QDialog):
             self._loading = False
             if before:
                 return
+            unread = int(value.get("unread") or 0)
+            self.unread_label.setText(f"{unread} 条天依的新回应")
+            self.unread_label.setVisible(unread > 0)
+            self.inbox.show_batch(token, value.get("inbox") or [])
             if self._posts:
                 self.post_list.setCurrentRow(selected)
             else:
@@ -392,7 +448,7 @@ class MomentsDialog(QDialog):
                 self._set_permission(False, "请选择一条动态")
 
         limit = min(200, max(50, len(self._posts)))
-        self.host.call("moments_list", (50, before) if before else (limit,), {}, got)
+        self.host.call("moments_list", (50, before) if before else (limit,), {"include_inbox": before is None}, got)
 
     def _set_permission(self, allowed: bool, text: str) -> None:
         self.comment_status.setText(text)

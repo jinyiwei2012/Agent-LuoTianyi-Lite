@@ -162,6 +162,8 @@ class MomentsService:
                 },
             )
             self.db.execute("UPDATE dynamic_posts SET updated_at=? WHERE id=?", (ts, post_id))
+            # 回复正文和目标终态一起提交，通知过程中即使被取消也不会留下未知状态。
+            self.mark_reply("comment" if parent_comment_id else "post", parent, "replied")
         await self._notify("agent_reply", post_id=post_id, comment_id=identity)
         return _comment_view(self.db.query_one("SELECT * FROM dynamic_comments WHERE id=?", (identity,)) or {}), True
 

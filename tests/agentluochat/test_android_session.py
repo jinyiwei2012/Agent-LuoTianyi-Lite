@@ -1,4 +1,5 @@
 """从手机命令通道验证建档、密钥、跨档案保护及重复提交。"""
+import asyncio
 import importlib.util
 import json
 import sys
@@ -77,6 +78,61 @@ async def test_creation_and_reopen(tmp_path, resources_template, backend):
     finally:
         await session.core.shutdown()
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("comment", [False, True])
+async def test_dynamic_unknown_outcome_is_not_resubmitted_on_restart(tmp_path, resources_template, backend, comment):
+    received = asyncio.Event()
+    marker = "待确认的私密内容"
+
+    async def handler(request):
+        backend.function_responses.append('{"should_reply": false, "reply": ""}')
+        response = backend.handler(request)
+        if marker in str(json.loads(request.content)):
+            received.set()
+            await asyncio.Event().wait()
+        return response
+
+    session = host.Session(
+        tmp_path, resources_template, Device(), transport=httpx.MockTransport(handler), dynamic_interval=0.02,
+    )
+    try:
+        create = dict(**session.envelope(), op_id="create", command="create_profile", args={})
+        assert (await session.request("invoke", create))["ok"]
+        await session.core.save_one_key("test-only")
+        post = await session.core.publish_post("原帖" if comment else marker)
+        if comment:
+            await session.core.comment(post["id"], marker)
+        await asyncio.wait_for(received.wait(), 5)
+    finally:
+        await session.core.shutdown()
+
+    session = make_session(tmp_path, resources_template, backend)
+    core = session.core
+    try:
+        await session.attach()
+        detail = await core.moment_detail(post["id"])
+        assert (detail["comments"][0] if comment else detail)["reply_status"] == "submitted"
+        previous_calls = len(backend.requests)
+        assert previous_calls == (2 if comment else 1)
+        await core.dynamic.run_once()
+        assert len(backend.requests) == previous_calls
+
+        # 未获前台准入的另一条请求仍可在新一轮前台检查中处理。
+        new_post = await core.publish_post("尚未发出的内容")
+        session.device.epoch = -1
+        assert (await core.dynamic.run_once())["skipped"] == 1
+        assert (await core.moment_detail(new_post["id"]))["reply_status"] == "pending"
+        assert len(backend.requests) == previous_calls
+        session.device.epoch = 2
+        core.client.begin_operation()
+        backend.function_responses.append('{"should_reply": false, "reply": ""}')
+        assert (await core.dynamic.run_once())["ignored"] == 1
+        assert len(backend.requests) == previous_calls + 1
+        assert marker not in str(backend.requests[-1]["body"])
+    finally:
+        await core.shutdown()
 
 
 @pytest.mark.asyncio
