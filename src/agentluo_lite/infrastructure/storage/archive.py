@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -15,7 +16,7 @@ import tempfile
 import threading
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from agentluo_lite.infrastructure.platform.paths import ProfilePaths, write_json_atomic
 from agentluo_lite.infrastructure.storage.settings_schema import (
@@ -29,15 +30,15 @@ from agentluo_lite.infrastructure.storage.archive_support import (
     MAX_ENTRIES,
     MAX_ENTRY_BYTES,
     MAX_EXPANDED_BYTES,
+    MAX_LITE_DB_BYTES,
     MAX_RECORDS,
     UPSTREAM_FORMAT,
     UPSTREAM_VERSION,
     ArchiveError,
     _SHA_RE,
     _read_json,
-    _read_members,
     _safe_name,
-    _sha256,
+    _scan_members,
 )
 from agentluo_lite.infrastructure.storage.chat_db import ChatDB, SCHEMA_VERSION as CHAT_SCHEMA_VERSION
 from agentluo_lite.infrastructure.storage.memory_db import MEMORY_SCHEMA_VERSION, MemoryDB
@@ -53,6 +54,7 @@ __all__ = [
     "MAX_ENTRIES",
     "MAX_ENTRY_BYTES",
     "MAX_EXPANDED_BYTES",
+    "MAX_LITE_DB_BYTES",
     "MAX_RECORDS",
     "MEMORY_SCHEMA_VERSION",
     "UPSTREAM_FORMAT",
@@ -71,8 +73,14 @@ __all__ = [
 # ============================================================================
 
 
+def _readonly_database(path: Path, *, immutable: bool = False) -> sqlite3.Connection:
+    # 安装路径和临时目录都可能包含 # 或字面量 %20，作为 URI 传入前须转义。
+    query = "?mode=ro&immutable=1" if immutable else "?mode=ro"
+    return sqlite3.connect(path.resolve().as_uri() + query, uri=True)
+
+
 def _sqlite_snapshot(source: Path, dest: Path) -> None:
-    src = sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True)
+    src = _readonly_database(source)
     try:
         dst = sqlite3.connect(str(dest))
         try:
@@ -81,6 +89,24 @@ def _sqlite_snapshot(source: Path, dest: Path) -> None:
             dst.close()
     finally:
         src.close()
+
+
+_BLOCK_SIZE = 256 * 1024
+
+
+def _file_digest(path: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        while block := handle.read(_BLOCK_SIZE):
+            digest.update(block)
+            size += len(block)
+    return digest.hexdigest(), size
+
+
+def _check_media(row: dict[str, Any], digest: str, size: int) -> None:
+    if row["sha256"] != digest or row["size_bytes"] != size:
+        raise ArchiveError("媒体原件与数据库登记的校验值或大小不符")
 
 
 def snapshot_lite_backup(profile: ProfilePaths) -> dict[str, Any]:
@@ -96,11 +122,13 @@ def snapshot_lite_backup(profile: ProfilePaths) -> dict[str, Any]:
         media_files: list[tuple[str, Path]] = []
         missing_media_ids: list[str] = []
         seen_media_paths: set[str] = set()
-        for row in _media_rows(profile):
+        checksums: dict[str, str] = {}
+        sizes: dict[str, int] = {}
+        for row in _media_rows(tmp_dir / "chat.sqlite"):
             media_id = str(row.get("id") or "")
             status = str(row.get("status") or "")
             rel = str(row.get("rel_path") or "")
-            if status == "missing" or not rel:
+            if status == "missing":
                 missing_media_ids.append(media_id)
                 continue
             if status != "available" or not _LITE_MEDIA_RE.fullmatch(rel) or ".." in rel.split("/"):
@@ -115,6 +143,8 @@ def snapshot_lite_backup(profile: ProfilePaths) -> dict[str, Any]:
                 fixed = tmp_dir / rel
                 fixed.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, fixed)
+                checksums[rel], sizes[rel] = _file_digest(fixed)
+                _check_media(row, checksums[rel], sizes[rel])
                 media_files.append((rel, path))
             else:
                 missing_media_ids.append(media_id)
@@ -129,16 +159,8 @@ def snapshot_lite_backup(profile: ProfilePaths) -> dict[str, Any]:
                 snap.commit()
             finally:
                 snap.close()
-        checksums: dict[str, str] = {}
-        sizes: dict[str, int] = {}
         for name in ("chat.sqlite", "memory.sqlite", "settings.json"):
-            data = (tmp_dir / name).read_bytes()
-            checksums[name] = _sha256(data)
-            sizes[name] = len(data)
-        for rel, path in media_files:
-            data = (tmp_dir / rel).read_bytes()
-            checksums[rel] = _sha256(data)
-            sizes[rel] = len(data)
+            checksums[name], sizes[name] = _file_digest(tmp_dir / name)
         manifest = {
             "format": LITE_BACKUP_FORMAT, "version": LITE_BACKUP_VERSION, "created_at": now_iso(),
             "profile_version": profile.version, "chat_schema": CHAT_SCHEMA_VERSION, "memory_schema": MEMORY_SCHEMA_VERSION,
@@ -189,11 +211,14 @@ def package_lite_backup(snapshot: dict[str, Any], target: Path) -> Path:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _media_rows(profile: ProfilePaths) -> list[dict[str, Any]]:
-    con = sqlite3.connect(f"file:{profile.chat_db.as_posix()}?mode=ro", uri=True)
+_MEDIA_QUERY = "SELECT id, rel_path, status, sha256, size_bytes FROM media"
+
+
+def _media_rows(path: Path) -> list[dict[str, Any]]:
+    con = _readonly_database(path)
     con.row_factory = sqlite3.Row
     try:
-        return [dict(r) for r in con.execute("SELECT id, rel_path, status FROM media").fetchall()]
+        return [dict(r) for r in con.execute(_MEDIA_QUERY)]
     finally:
         con.close()
 
@@ -245,56 +270,55 @@ def _required_tables_for(kind: str, schema_version: int) -> dict[str, set[str]]:
     return _CHAT_REQUIRED_TABLES
 
 
-def _validate_sqlite_member(blob: bytes, *, kind: str) -> tuple[int, list[dict[str, Any]]]:
-    if len(blob) < 512 or not blob.startswith(b"SQLite format 3\x00"):
+def _validate_sqlite_member(path: Path, *, kind: str) -> tuple[int, list[dict[str, Any]]]:
+    with path.open("rb") as handle:
+        header = handle.read(16)
+    if path.stat().st_size < 512 or header != b"SQLite format 3\x00":
         raise ArchiveError(f"Lite 备份的 {kind}.sqlite 不是已初始化的 SQLite 数据库")
     supported = _SUPPORTED_CHAT_SCHEMAS if kind == "chat" else {MEMORY_SCHEMA_VERSION}
     media_rows: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="agentluo-lite-verify-") as td:
-        path = Path(td) / f"{kind}.sqlite"
-        path.write_bytes(blob)
-        con = None
+    con = None
+    try:
+        con = _readonly_database(path, immutable=True)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA trusted_schema=OFF")
+        con.execute("PRAGMA query_only=ON")
+        integrity = [tuple(r) for r in con.execute("PRAGMA integrity_check").fetchall()]
+        if integrity != [("ok",)]:
+            raise ArchiveError(f"Lite 备份的 {kind}.sqlite 完整性校验失败")
+        row = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        if row is None:
+            raise ArchiveError(f"Lite 备份的 {kind}.sqlite 缺少数据库版本")
         try:
-            con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
-            con.row_factory = sqlite3.Row
-            con.execute("PRAGMA trusted_schema=OFF")
-            con.execute("PRAGMA query_only=ON")
-            integrity = [tuple(r) for r in con.execute("PRAGMA integrity_check").fetchall()]
-            if integrity != [("ok",)]:
-                raise ArchiveError(f"Lite 备份的 {kind}.sqlite 完整性校验失败")
-            row = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-            if row is None:
-                raise ArchiveError(f"Lite 备份的 {kind}.sqlite 缺少数据库版本")
-            try:
-                db_schema = int(str(row[0]))
-            except ValueError as exc:
-                raise ArchiveError(f"Lite 备份的 {kind}.sqlite 版本值非法") from exc
-            if db_schema not in supported:
-                raise ArchiveError(f"Lite 备份的 {kind}.sqlite 数据库版本不受支持")
-            required = _required_tables_for(kind, db_schema)
-            for table, columns in required.items():
-                actual = {str(r[1]) for r in con.execute(f'PRAGMA table_info("{table}")').fetchall()}
-                if not actual or not columns <= actual:
-                    raise ArchiveError(f"Lite 备份的 {kind}.sqlite 缺少必要表或列：{table}")
-            if kind == "chat" and db_schema == 1:
-                actual = {str(r[1]) for r in con.execute('PRAGMA table_info("call_records")').fetchall()}
-                if "result" in actual:
-                    raise ArchiveError("Lite 备份的 chat.sqlite 版本与表结构不一致")
-            if con.execute("PRAGMA foreign_key_check").fetchall():
-                raise ArchiveError(f"Lite 备份的 {kind}.sqlite 外键引用不完整")
-            if kind == "chat":
-                media_rows = [dict(r) for r in con.execute("SELECT id, rel_path, status FROM media").fetchall()]
-        except ArchiveError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise ArchiveError(f"Lite 备份的 {kind}.sqlite 无法通过只读校验") from exc
-        finally:
-            if con is not None:
-                con.close()
+            db_schema = int(str(row[0]))
+        except ValueError as exc:
+            raise ArchiveError(f"Lite 备份的 {kind}.sqlite 版本值非法") from exc
+        if db_schema not in supported:
+            raise ArchiveError(f"Lite 备份的 {kind}.sqlite 数据库版本不受支持")
+        required = _required_tables_for(kind, db_schema)
+        for table, columns in required.items():
+            actual = {str(r[1]) for r in con.execute(f'PRAGMA table_info("{table}")').fetchall()}
+            if not actual or not columns <= actual:
+                raise ArchiveError(f"Lite 备份的 {kind}.sqlite 缺少必要表或列：{table}")
+        if kind == "chat" and db_schema == 1:
+            actual = {str(r[1]) for r in con.execute('PRAGMA table_info("call_records")').fetchall()}
+            if "result" in actual:
+                raise ArchiveError("Lite 备份的 chat.sqlite 版本与表结构不一致")
+        if con.execute("PRAGMA foreign_key_check").fetchall():
+            raise ArchiveError(f"Lite 备份的 {kind}.sqlite 外键引用不完整")
+        if kind == "chat":
+            media_rows = [dict(r) for r in con.execute(_MEDIA_QUERY)]
+    except ArchiveError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ArchiveError(f"Lite 备份的 {kind}.sqlite 无法通过只读校验") from exc
+    finally:
+        if con is not None:
+            con.close()
     return db_schema, media_rows
 
 
-def _validate_lite_members(members: dict[str, bytes], manifest: dict[str, Any]) -> dict[str, Any]:
+def _validate_lite_members(members: dict[str, Path], manifest: dict[str, Any]) -> tuple[dict[str, Any], int, int]:
     checksums = manifest.get("files")
     sizes = manifest.get("sizes")
     if not isinstance(checksums, dict) or not isinstance(sizes, dict):
@@ -309,9 +333,10 @@ def _validate_lite_members(members: dict[str, bytes], manifest: dict[str, Any]) 
         if name.startswith("media/") and (not _LITE_MEDIA_RE.fullmatch(name) or ".." in name.split("/")):
             raise ArchiveError("Lite 备份媒体路径非法")
         checksum = checksums[name]
-        if not isinstance(checksum, str) or not _SHA_RE.fullmatch(checksum) or _sha256(members[name]) != checksum:
+        actual_digest, size = _file_digest(members[name])
+        if not isinstance(checksum, str) or not _SHA_RE.fullmatch(checksum) or actual_digest != checksum:
             raise ArchiveError(f"Lite 备份文件校验失败：{name}")
-        if type(sizes[name]) is not int or sizes[name] != len(members[name]):
+        if type(sizes[name]) is not int or sizes[name] != size:
             raise ArchiveError(f"Lite 备份文件大小不符：{name}")
     if not all(name in members for name in ("chat.sqlite", "memory.sqlite", "settings.json")):
         raise ArchiveError("Lite 备份缺少必要文件")
@@ -324,7 +349,7 @@ def _validate_lite_members(members: dict[str, bytes], manifest: dict[str, Any]) 
     ):
         raise ArchiveError("Lite 备份的数据库版本与当前程序不一致")
     try:
-        settings = json.loads(members["settings.json"].decode("utf-8"))
+        settings = json.loads(members["settings.json"].read_text(encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001
         raise ArchiveError("Lite 备份 settings.json 非法") from exc
     _validate_lite_settings(settings)
@@ -341,6 +366,7 @@ def _validate_lite_members(members: dict[str, bytes], manifest: dict[str, Any]) 
                 raise ArchiveError("Lite 备份媒体记录与其原件不一致")
             if rel in referenced:
                 raise ArchiveError("Lite 备份媒体记录与相对路径不是一一对应")
+            _check_media(row, checksums[rel], sizes[rel])
             referenced.add(rel)
         elif status == "missing":
             if rel != "":
@@ -350,51 +376,79 @@ def _validate_lite_members(members: dict[str, bytes], manifest: dict[str, Any]) 
     archived_media = {name for name in members if name.startswith("media/")}
     if archived_media != referenced:
         raise ArchiveError("Lite 备份包含未引用媒体或缺少已声明媒体")
-    return settings
+    return settings, len(media_rows), len(media_rows) - len(referenced)
 
 
-def inspect_lite_backup(path: Path) -> dict[str, Any]:
-    members, _kind = _read_members(path)
+def _stage_lite_backup(path: Path, directory: Path) -> tuple[dict[str, Any], dict[str, Path]]:
+    """按块解到专用临时目录。校验完毕前不把归档给出的名字当成本机路径。"""
+    def stage(handle: BinaryIO, size: int) -> Path:
+        try:
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as dest:
+                remaining = size
+                while remaining:
+                    block = handle.read(min(remaining, _BLOCK_SIZE))
+                    if not block:
+                        raise ArchiveError("归档内文件长度不符")
+                    dest.write(block)
+                    remaining -= len(block)
+                if handle.read(1):
+                    raise ArchiveError("归档文件在读取期间发生变化")
+        except OSError as exc:
+            raise ArchiveError("无法读取或暂存备份文件，请检查读取权限与剩余磁盘空间") from exc
+        return Path(dest.name)
+
+    members, _kind = _scan_members(path, upstream=False, read=stage)
     if "manifest.json" not in members:
         raise ArchiveError("不是有效的 Lite 备份：缺少 manifest.json")
-    manifest = _read_json(members["manifest.json"])
+    manifest = _read_json(members["manifest.json"].read_bytes())
     if not isinstance(manifest, dict) or manifest.get("format") != LITE_BACKUP_FORMAT:
         raise ArchiveError("不是 AgentluoChat-Lite 整档备份")
     if type(manifest.get("version")) is not int or manifest.get("version") != LITE_BACKUP_VERSION:
         raise ArchiveError("不支持的 Lite 备份版本")
-    settings = _validate_lite_members(members, manifest)
+    settings, media_count, missing_count = _validate_lite_members(members, manifest)
     return {
-        "kind": "lite", "manifest": manifest, "members": members, "warnings": [], "settings": settings,
-        "counts": {"files": len(members) - 1, "media": sum(1 for name in members if name.startswith("media/"))},
-    }
+        "kind": "lite", "manifest": manifest, "path": path, "warnings": [], "settings": settings,
+        "members": {"settings.json": members["settings.json"].read_bytes()},
+        "counts": {"files": len(members) - 1, "media": media_count},
+        "media_missing": missing_count,
+    }, members
+
+
+def inspect_lite_backup(path: Path) -> dict[str, Any]:
+    """只读预览。两库和媒体只在校验期间暂存，恢复时须提供原包并比对清单。"""
+    with tempfile.TemporaryDirectory(prefix="agentluo-lite-verify-") as td:
+        checked, _ = _stage_lite_backup(Path(path), Path(td))
+        return checked
 
 
 def restore_lite_backup_into_profile(archive: dict[str, Any], profile: ProfilePaths) -> None:
     """把已校验的 Lite 备份解到一个新的档案目录（调用方随后原子切换 current）。"""
-    members: dict[str, bytes] = archive["members"]
     manifest = archive.get("manifest")
     if not isinstance(manifest, dict):
         raise ArchiveError("Lite 备份缺少清单信息")
-    settings = _validate_lite_members(members, manifest)
     profile.directory.mkdir(parents=True, exist_ok=True)
     root = profile.directory.resolve()
-    for name in ("chat.sqlite", "memory.sqlite"):
-        target = (profile.directory / name).resolve()
-        if target.parent != root:
-            raise ArchiveError("Lite 备份路径非法")
-        target.write_bytes(members[name])
+    # 预览不保留整包字节。切档前再次核验本次实际解出的文件，避免用到被替换的源包。
+    with tempfile.TemporaryDirectory(prefix="restore-", dir=root) as td:
+        checked, members = _stage_lite_backup(archive["path"], Path(td))
+        if checked["manifest"] != manifest:
+            raise ArchiveError("备份内容在预览后发生变化，请重新预览")
+        settings = checked["settings"]
+        for name, source in members.items():
+            if name in {"manifest.json", "settings.json"}:
+                continue
+            target = (root / name).resolve()
+            # ProfilePaths.ensure() 会预先创建两个零字节的数据库占位文件。
+            if root not in target.parents or (
+                target.exists() and (name not in {"chat.sqlite", "memory.sqlite"} or target.stat().st_size)
+            ):
+                raise ArchiveError("Lite 备份路径非法或重复")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source.replace(target)
     settings_target = profile.settings_file.resolve()
     if settings_target.parent != root:
         raise ArchiveError("Lite 备份路径非法")
     write_json_atomic(profile.settings_file, portable_settings(settings))
-    for name, blob in members.items():
-        if name.startswith("media/"):
-            _safe_name(name)
-            target = (profile.directory / name).resolve()
-            if root not in target.parents:
-                raise ArchiveError("Lite 备份包含越界媒体路径")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(blob)
     # 两库已通过只读完整性/版本校验；这里再以程序自身打开并关闭原项目导入入口
     try:
         chat = ChatDB(profile.chat_db)

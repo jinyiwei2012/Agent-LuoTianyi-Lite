@@ -5,6 +5,7 @@ import hashlib
 import io
 import os
 import uuid
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -118,19 +119,20 @@ class MediaStore:
         try:
             with Image.open(io.BytesIO(data)) as probe:
                 probe.verify()
-            image = Image.open(io.BytesIO(data))
-            image = ImageOps.exif_transpose(image)
-            width, height = image.size
-            fmt = (image.format or "").upper()
+            with Image.open(io.BytesIO(data)) as source:
+                # 转置产生的副本不保留 format，先记下原格式。
+                fmt = (source.format or "").upper()
+                image = ImageOps.exif_transpose(source)
         except Exception as exc:  # noqa: BLE001
             raise MediaError("无法识别的图片文件") from exc
+        # Pillow 的内存副本退出自身上下文时不会释放像素，编码失败也应显式关闭。
+        with closing(image):
+            width, height = image.size
+            if fmt not in IMAGE_FORMATS:
+                with io.BytesIO() as buffer:
+                    image.save(buffer, format="PNG")
+                    data = buffer.getvalue()
         mime, ext = IMAGE_FORMATS.get(fmt, ("image/png", "png"))
-        if fmt not in IMAGE_FORMATS:
-            # 未知但可解码格式转 PNG；常见格式保持原件字节不变
-            buffer = io.BytesIO()
-            image.save(buffer, format="PNG")
-            data = buffer.getvalue()
-            mime, ext = "image/png", "png"
         subdir = "avatars" if kind == "avatar" else None
         return self._insert(kind=kind, mime=mime, data=data, ext=ext, width=width, height=height, original_name=original_name, subdir=subdir)
 
@@ -175,6 +177,15 @@ class MediaStore:
         if row is None:
             raise MediaError("媒体不存在")
         return f"data:{row['mime_type']};base64,{base64.b64encode(self.read_bytes(media_id)).decode('ascii')}"
+
+    def remove_old_avatar(self, media_id: str) -> bool:
+        """旧包里头像设置可能指向聊天原图，重置时只移除独占的头像。"""
+        row = self.row(media_id)
+        if not row or row["kind"] != "avatar":
+            return False
+        if self.db.query_one("SELECT 1 FROM messages WHERE media_id=? LIMIT 1", (media_id,)):
+            return False
+        return self.delete(media_id)
 
     def delete(self, media_id: str) -> bool:
         row = self.row(media_id)

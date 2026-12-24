@@ -1138,6 +1138,51 @@ def test_queued_events_after_quit_do_not_play_or_mutate_ui(window_factory, qt_ap
     assert window.history.views() == before_views
 
 
+def test_chat_thumbnail_and_preview_apply_exif_without_changing_original(qt_app, tmp_path) -> None:
+    from PySide6.QtWidgets import QScrollArea
+
+    from agentluo_lite.desktop.widgets import ClickableImage, ImagePreviewDialog, MessageBubble
+
+    source = tmp_path / "oriented.jpg"
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (320, 180), "navy").save(source, format="JPEG", exif=exif)
+    original = source.read_bytes()
+    media = {"available": True, "path": str(source)}
+    bubble = MessageBubble({"role": "user", "kind": "image", "media": media})
+    preview = ImagePreviewDialog(str(source))
+    try:
+        thumbnail = bubble.findChild(ClickableImage).pixmap()
+        full = preview.findChild(QScrollArea).widget().pixmap()
+        assert thumbnail.height() == 250 and 139 <= thumbnail.width() <= 141
+        assert full.height() > full.width() > 0
+        assert source.read_bytes() == original
+    finally:
+        preview.close()
+        bubble.close()
+
+
+def test_uncropped_phone_avatar_keeps_camera_orientation_in_chat_and_settings(window_factory, qt_app, tmp_path):
+    # 手机恢复的头像可能保留相机 EXIF，方向 6 将原图左红右蓝变成上红下蓝。
+    path = tmp_path / "phone-avatar.jpg"
+    raw = Image.new("RGB", (640, 360), "blue")
+    raw.paste("red", (0, 0, 320, 360))
+    exif = Image.Exif()
+    exif[274] = 6
+    raw.save(path, format="JPEG", exif=exif)
+    original = path.read_bytes()
+    avatar = {"configured": True, "path": str(path)}
+    window, _ = window_factory(make_boot([make_message("m1", 1, role="user")], avatar=avatar), show=True)
+    settings = _open_settings(window, qt_app)
+    badge = window.history._widgets["m1"]._avatar
+    for widget, side in ((badge, 34), (settings.avatar_preview, 80)):
+        image = widget.pixmap().toImage()
+        assert image.width() == image.height() == side
+        assert image.pixelColor(side // 4, side // 4).red() > 200
+        assert image.pixelColor(side // 4, 3 * side // 4).blue() > 200
+    assert path.read_bytes() == original
+
+
 def test_message_bubble_applies_user_avatar_on_construction_reset_and_new_message(window_factory, qt_app, tmp_path) -> None:
     avatar = tmp_path / "user_avatar.png"
     Image.new("RGB", (24, 24), (180, 90, 120)).save(avatar)

@@ -11,7 +11,7 @@ import stat
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Callable, TypeVar
 
 from agentluo_lite.infrastructure.storage.settings_schema import MAX_PREFERENCE_LENGTH
 from agentluo_lite.infrastructure.timeutil import BEIJING, get_zone, now_iso, parse_iso
@@ -20,6 +20,7 @@ MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 MAX_EXPANDED_BYTES = 2 * 1024 * 1024 * 1024
 MAX_ENTRY_BYTES = 64 * 1024 * 1024
 MAX_DATA_JSON_BYTES = 256 * 1024 * 1024
+MAX_LITE_DB_BYTES = 1024 * 1024 * 1024
 MAX_ENTRIES = 4096
 MAX_RECORDS = 100_000
 UPSTREAM_FORMAT = "agentluo-data"
@@ -82,16 +83,33 @@ def _check_size(name: str, size: int, upstream: bool) -> None:
     if upstream and name == "data.json":
         if size > MAX_DATA_JSON_BYTES:
             raise ArchiveError("双端备份的 data.json 超过 256 MiB，请在双端核对导出范围。")
+    elif not upstream and name in {"chat.sqlite", "memory.sqlite"}:
+        if size > MAX_LITE_DB_BYTES:
+            raise ArchiveError(f"Lite 备份的 {name} 超过 1 GiB")
     elif size > MAX_ENTRY_BYTES:
         raise ArchiveError("归档内单个文件超过 64 MiB")
 
 
-def _read_members(path: Path, *, upstream: bool = False) -> tuple[dict[str, bytes], str]:
-    """读取 ZIP 或目录包，返回 ({相对路径: 内容}, kind)。只读，不写任何文件。"""
+def _read_members(path: Path, *, upstream: bool) -> tuple[dict[str, bytes], str]:
+    """原项目导入需要完整的 JSON 和媒体字节。"""
+    def read(handle: BinaryIO, size: int) -> bytes:
+        data = handle.read(size + 1)
+        if len(data) != size:
+            raise ArchiveError("归档内文件长度不符")
+        return data
+
+    return _scan_members(path, upstream=upstream, read=read)
+
+
+_T = TypeVar("_T")
+
+
+def _scan_members(path: Path, *, upstream: bool, read: Callable[[BinaryIO, int], _T]) -> tuple[dict[str, _T], str]:
+    """对 ZIP 与目录包执行统一检查，通过后逐个交由调用方限量读取。"""
     path = Path(path)
     if not path.exists():
         raise ArchiveError("归档文件或目录不存在")
-    members: dict[str, bytes] = {}
+    members: dict[str, _T] = {}
     if path.is_dir():
         total = 0
         count = 0
@@ -133,12 +151,9 @@ def _read_members(path: Path, *, upstream: bool = False) -> tuple[dict[str, byte
                     raise ArchiveError("归档条目过多或展开后过大")
                 try:
                     with open(full, "rb") as handle:
-                        data = handle.read(size + 1)
+                        members[rel] = read(handle, size)
                 except OSError as exc:
                     raise ArchiveError("归档文件无法读取") from exc
-                if len(data) != size:
-                    raise ArchiveError("归档文件在读取期间发生变化")
-                members[rel] = data
         return members, "dir"
     if path.stat().st_size > MAX_ARCHIVE_BYTES:
         raise ArchiveError("归档文件过大")
@@ -161,10 +176,8 @@ def _read_members(path: Path, *, upstream: bool = False) -> tuple[dict[str, byte
                 total += info.file_size
                 if total > MAX_EXPANDED_BYTES:
                     raise ArchiveError("归档展开后过大")
-                data = archive.read(info)
-                if len(data) != info.file_size:
-                    raise ArchiveError("归档内文件长度不符")
-                members[name] = data
+                with archive.open(info) as handle:
+                    members[name] = read(handle, info.file_size)
     except ArchiveError:
         raise
     except (zipfile.BadZipFile, OSError, RuntimeError) as exc:

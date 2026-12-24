@@ -201,6 +201,30 @@ async def test_set_avatar_pause_and_cancellation_roll_back_new_media(paths, back
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind,replace", [("image", False), ("avatar", True)])
+async def test_restored_avatar_reference_cannot_delete_chat_original(paths, backend, tmp_path, kind, replace):
+    core = make_core(paths, backend)
+    try:
+        photo = tmp_path / "shared.png"
+        Image.new("RGB", (12, 12), "blue").save(photo)
+        data = photo.read_bytes()
+        media_id = core.media.save_image_original(data, photo.name, kind=kind)["id"]
+        core.chat_db.add_message(id="shared", kind="image", role="user", media_id=media_id, status="displayed")
+        core.settings_store.update({"ui": {"avatar_media_id": media_id}})
+        backup = await core.backup(str(tmp_path / "shared.zip"))
+        preview = await core.preview_archive("lite", backup["path"])
+        await core.commit_archive(preview["preview_id"], confirm_replace=True)
+        if replace:
+            await core.set_avatar(str(photo))
+        else:
+            await core.reset_avatar()
+        assert core.settings_store.get("ui.avatar_media_id") != media_id
+        assert core.media.read_bytes(core.chat_db.get_message("shared")["media_id"]) == data
+    finally:
+        await core.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_cropped_avatar_backup_restore_roundtrip(paths, backend, tmp_path) -> None:
     core = make_core(paths, backend)
     try:

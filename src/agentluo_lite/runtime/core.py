@@ -629,7 +629,7 @@ class Core:
             committed_id = new_media_id
             new_media_id = None
             if old_media_id and old_media_id != committed_id:
-                media.delete(old_media_id)
+                media.remove_old_avatar(old_media_id)
             info = self.avatar_info()
             await self.events.emit("avatar.updated", avatar=info)
             return info
@@ -645,7 +645,7 @@ class Core:
         old = str(self.settings_store.get("ui.avatar_media_id", "") or "")
         self.settings_store.update({"ui": {"avatar_media_id": ""}})
         if old:
-            self.media.delete(old)
+            self.media.remove_old_avatar(old)
         info = self.avatar_info()
         await self.events.emit("avatar.updated", avatar=info)
         return info

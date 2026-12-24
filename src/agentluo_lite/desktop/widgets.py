@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QPixmap, QRegion
+from PySide6.QtGui import QIcon, QImageReader, QPixmap, QPixmapCache, QRegion
 from PySide6.QtWidgets import (
     QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMessageBox, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
@@ -23,6 +23,34 @@ def ui_time(view: dict[str, Any]) -> str:
     if "T" in raw:
         raw = raw.split("T", 1)[1]
     return raw[:5]
+
+
+def _display_pixmap(path: str, *, thumbnail: bool = False) -> QPixmap:
+    # 消息和手机头像原件保留相机方向标记，仅在显示副本上应用方向变换。
+    reader = QImageReader(path)
+    reader.setAutoTransform(True)
+    if thumbnail:
+        size = reader.size()
+        if max(size.width(), size.height()) > 250:
+            reader.setScaledSize(size.scaled(250, 250, Qt.AspectRatioMode.KeepAspectRatio))
+    return QPixmap.fromImage(reader.read())
+
+
+def avatar_pixmap(path: str, size: int) -> QPixmap:
+    """头像原件有独立的档案路径，复用小尺寸副本，避免每条消息重复解码。"""
+    if not path:
+        return QPixmap()
+    key = f"avatar:{size}:{path}"
+    cached = QPixmapCache.find(key)
+    if cached is not None:
+        return cached
+    pix = _display_pixmap(path, thumbnail=True)
+    if not pix.isNull():
+        side = min(pix.width(), pix.height())
+        pix = pix.copy((pix.width() - side) // 2, (pix.height() - side) // 2, side, side)
+        pix = pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        QPixmapCache.insert(key, pix)
+    return pix
 
 
 class ClickableImage(QLabel):
@@ -51,7 +79,7 @@ class ImagePreviewDialog(QDialog):
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pix = QPixmap(path)
+        pix = _display_pixmap(path)
         label = QLabel()
         label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         if pix.isNull():
@@ -82,12 +110,11 @@ class AvatarBadge(QLabel):
         )
 
     def set_image(self, path: str) -> None:
-        pix = QPixmap(path) if path else QPixmap()
+        pix = avatar_pixmap(path, self.width())
         if pix.isNull():
             self.setPixmap(QPixmap())
             self.setText(self._text)
             return
-        pix = pix.scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
         self.setPixmap(pix)
         self.setStyleSheet(f"border-radius: {self.width() // 2}px; background: {self._background};")
         self.setMask(QRegion(self.rect(), QRegion.RegionType.Ellipse))
@@ -241,7 +268,7 @@ class MessageBubble(QWidget):
             self._body.addWidget(label)
             return
         path = str(media.get("path") or "")
-        pix = QPixmap(path)
+        pix = _display_pixmap(path, thumbnail=True)
         if pix.isNull():
             label = QLabel("[图片]（当前无法预览）")
             label.setStyleSheet("color: #526470; font-size: 13px;")
