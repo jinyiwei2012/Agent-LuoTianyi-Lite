@@ -659,8 +659,9 @@ class MainWindow(QMainWindow):
         self._reload_all()
 
     def _ev_cache_cleared(self, event: dict[str, Any]) -> None:
+        retained = set(event.get("retained_ids") or [])
         for view in self.history.views():
-            if view.get("replay_path"):
+            if view.get("replay_path") and view.get("id") not in retained:
                 updated = {**view, "replay_path": ""}
                 self._touch_history_message(updated)
                 self.history.upsert(updated, scroll=False)

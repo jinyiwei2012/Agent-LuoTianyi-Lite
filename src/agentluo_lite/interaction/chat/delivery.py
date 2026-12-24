@@ -210,6 +210,9 @@ class SegmentDelivery:
             if stream is not None:
                 await stream(play_id)
             status = await rt.wait_play(play_id)
+        except OSError:
+            await self.events.emit("playback.error", message_id=message_id, error=error_text)
+            raise
         finally:
             if rt.current_play_id == play_id:
                 rt.current_play_id = None
@@ -275,7 +278,8 @@ class SegmentDelivery:
         async def deliver(play_id: str) -> None:
             tmp = path.with_suffix(".wav.tmp")
             try:
-                with wave.open(str(tmp), "wb") as wav:
+                tmp.parent.mkdir(parents=True, exist_ok=True)
+                with tmp.open("wb") as output, wave.open(output, "wb") as wav:
                     wav.setparams((1, 2, SAMPLE_RATE, 0, "NONE", ""))
                     wav.writeframesraw(first)
                     await self.events.emit("play_pcm", play_id=play_id, pcm=first)

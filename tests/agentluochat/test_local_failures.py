@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from agentluo_lite.infrastructure.platform.secrets import SecretError, SecretStore
+from tests.agentluochat.conftest import make_core
 
 URL = "https://example.test"
 
@@ -59,3 +60,27 @@ def test_unreadable_secrets_cannot_be_overwritten(paths, monkeypatch):
         store.clear()
     assert before == old.path.read_bytes()
     assert SecretStore(paths.secrets_dir).load("chat", URL) == "original"
+
+
+async def test_cache_freed_excludes_failed_files(paths, backend, monkeypatch):
+    core = make_core(paths, backend)
+    try:
+        root = core.chat.tts_cache_dir
+        held = root / "held.wav"
+        held.write_bytes(b"held")
+        (root / "free.wav").write_bytes(b"abc")
+        unlink = Path.unlink
+
+        def locked(path, *args, **kwargs):
+            if path == held:
+                raise PermissionError
+            unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", locked)
+        events = []
+        core.events.subscribe(events.append)
+        assert await core.clear_cache() == {"freed": 3, "failed": 1}
+        assert events[-1]["retained_ids"] == ["held"]
+        assert core.cache_size() == 4
+    finally:
+        await core.shutdown()

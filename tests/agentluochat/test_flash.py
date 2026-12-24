@@ -93,6 +93,9 @@ async def test_flash_delivery(paths, backend, monkeypatch, end):
         assert play["stream_rate"] == 24000
         mid = play["message_id"]
         assert not core.cached_tts_path(mid)
+        if end == "complete":
+            # 清理不能删掉正在写入的临时流，首轮仍须正确提交重播文件。
+            assert (await core.clear_cache())["freed"] == 0
         if end == "stop":
             await core.stop_playback()
         else:
@@ -114,6 +117,21 @@ async def test_flash_delivery(paths, backend, monkeypatch, end):
         await wait_until(lambda: any(e["type"] == "round_finished" for e in events))
         assert any(e["type"] == "tts.error" for e in events) == (end == "disconnect")
         assert "今天过得怎么样" in (await core.bootstrap())["history"]["messages"][-1]["content"]
+        if end == "complete":
+            size = Path(core.cached_tts_path(mid)).stat().st_size
+            assert (await core.clear_cache())["freed"] == size
+            assert not core.cached_tts_path(mid)
+            for i in (2, 3):
+                backend.chat_responses.append(["[欣喜]继续说说你今天的事情吧！"])
+                await core.send_text(f"第{i}次")
+                await wait_until(lambda: len(listener.plays) == i)
+                current = listener.plays[-1]
+                await wait_until(lambda: core.cached_tts_path(current["message_id"]))
+                chunks = [e["pcm"] for e in events if e["type"] == "play_pcm" and e["play_id"] == current["play_id"]]
+                assert chunks == [first, second, b""]
+                await core.playback_ended(current["play_id"], "completed")
+                await wait_until(lambda: sum(e["type"] == "round_finished" for e in events) == i)
+            assert not any(e["type"] in {"tts.error", "playback.error"} for e in events)
     finally:
         await core.shutdown()
 

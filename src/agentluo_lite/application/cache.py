@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import shutil
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,17 +21,25 @@ class ProfileCache:
             return 0
         return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
 
-    async def clear_cache(self) -> dict[str, Any]:
-        root = self.root
-        freed = self.cache_size()
-        if root.is_dir():
-            for child in root.iterdir():
-                if child.is_dir():
-                    shutil.rmtree(child, ignore_errors=True)
-                else:
-                    try:
-                        child.unlink()
-                    except OSError:
-                        pass
-        await self.events.emit("cache.cleared", freed=freed)
-        return {"freed": freed}
+    async def clear_cache(self, *, writing: bool = False) -> dict[str, Any]:
+        # 保留服务仍在使用的目录和在写的临时流，逐个统计实际释放的文件。
+        freed = failed = 0
+        retained = []
+        for child in self.root.rglob("*"):
+            if writing and child.suffix == ".tmp":
+                continue
+            try:
+                if child.is_symlink() or not child.is_file():
+                    continue
+                size = child.stat().st_size
+                child.unlink()
+                freed += size
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                failed += 1
+                if child.parent == self.root / "tts" and child.suffix in {".wav", ".mp3", ".pcm"}:
+                    retained.append(child.stem)
+                logging.getLogger(__name__).warning("清理缓存失败：%s", type(exc).__name__)
+        await self.events.emit("cache.cleared", freed=freed, failed=failed, retained_ids=retained)
+        return {"freed": freed, "failed": failed}

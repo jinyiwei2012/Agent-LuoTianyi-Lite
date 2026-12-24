@@ -982,7 +982,7 @@ class Core:
 
     async def clear_cache(self) -> dict[str, Any]:
         self._require_not_paused()
-        return await self.cache.clear_cache()
+        return await self.cache.clear_cache(writing=self.chat.has_unfinished_work())
 
     def cached_tts_path(self, message_id: str) -> str:
         return self.chat.cached_tts_path(message_id)

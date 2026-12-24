@@ -43,7 +43,7 @@ function Shell(){
   const version=useRef('');
   const revision=useRef(0);
   const cacheRevision=useRef(0);
-  const invalidateSpeech=rows=>rows.map(row=>row.replay && !row.media?.mime_type?.startsWith('audio/')
+  const invalidateSpeech=(rows,retained=new Set())=>rows.map(row=>row.replay && !retained.has(row.id) && !row.media?.mime_type?.startsWith('audio/')
     ? {...row,replay:false} : row);
   const snapshot=data?.snapshot;
   const bg=dark?'#151c24':'#f2f8fc',fg=dark?'#eaf2ff':'#193551';
@@ -67,7 +67,8 @@ function Shell(){
         if(changed){setMore(p.snapshot.history.has_more);setThinking(false);}
       } else if (type==='cache.cleared'){
         cacheRevision.current++;
-        setMessages(invalidateSpeech);
+        const retained=new Set(p.retained_ids||[]);
+        setMessages(old=>invalidateSpeech(old,retained));
       } else if (type==='audio'){
         audio(p);
       } else if(['message.accepted','message.updated','present_segment'].includes(type)){

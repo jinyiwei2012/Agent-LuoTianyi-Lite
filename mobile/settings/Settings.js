@@ -109,8 +109,9 @@ function Operations() {
       <Button label="清理缓存" disabled={!size} onPress={()=>dialog({
         title:'清理本机缓存',text:'清理后，已缓存的合成语音将无法重播。保留历史文字、原图、导入的录音和个人记忆。',action:'清理',
         confirm:()=>run(async()=>{
-          await invoke('clear_cache');
+          const {failed} = await invoke('clear_cache');
           setSize(await invoke('cache_size'));
+          if (failed) throw new Error('有 '+failed+' 个缓存文件无法删除，请稍后重试。');
         }),
       })}/>
     </Section>
