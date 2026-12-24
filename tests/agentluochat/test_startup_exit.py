@@ -483,21 +483,76 @@ def test_engine_invoke_rejects_stale_profile_version_before_target_and_keeps_pos
         stale = next(item for item in outcomes if item.get("id") == "stale")
         assert stale["ok"] is False
         assert stale["error_type"] == "ProfileChanged"
+        assert stale["profile_version"] == version + "-stale"
         assert "档案已切换" in stale["error"]
 
         engine.invoke("match", "history_page", (), {"limit": 1}, expected_profile_version=version)
         _wait_until(lambda: any(item.get("id") == "match" for item in outcomes), timeout=5)
         matched = next(item for item in outcomes if item.get("id") == "match")
         assert matched["ok"] is True
+        assert matched["profile_version"] == version
 
         engine.invoke("legacy", "history_page", (), {"limit": 1})
         _wait_until(lambda: any(item.get("id") == "legacy" for item in outcomes), timeout=5)
         legacy = next(item for item in outcomes if item.get("id") == "legacy")
         assert legacy["ok"] is True
+        assert legacy["profile_version"] == version
     finally:
         if engine.isRunning():
             engine.request_shutdown()
             assert engine.wait(5000)
+
+
+def test_engine_repeated_send_joins_pending_command_and_replays_receipt(install_root, monkeypatch):
+    engine = EngineThread(install_root, transport=httpx.MockTransport(lambda request: httpx.Response(500)))
+    started = threading.Event()
+    ready = threading.Event()
+    release = threading.Event()
+    outcomes = []
+    original = engine_module.COMMANDS["send_text"]
+
+    async def paused(core, text):
+        started.set()
+        assert await asyncio.to_thread(release.wait, 8)
+        return await original(core, text)
+
+    monkeypatch.setitem(engine_module.COMMANDS, "send_text", paused)
+    engine.ready.connect(lambda boot: ready.set(), Qt.ConnectionType.DirectConnection)
+    engine.result.connect(outcomes.append, Qt.ConnectionType.DirectConnection)
+    engine.start()
+    try:
+        assert ready.wait(8)
+        version = engine.core.profile.version
+
+        def send(text):
+            engine.invoke("repeat", "send_text", (text,), expected_profile_version=version)
+
+        send("一次")
+        assert started.wait(5)
+        send("一次")
+        send("冲突")
+        _wait_until(lambda: len(outcomes) == 1)
+        assert outcomes[0]["error_type"] == "Conflict"
+        release.set()
+        _wait_until(lambda: len(outcomes) == 3)
+        send("一次")
+        _wait_until(lambda: len(outcomes) == 4)
+        assert outcomes[1] == outcomes[2] == outcomes[3]
+        assert outcomes[1]["value"]["seq"] == 1
+        assert all(item["profile_version"] == version and item["id"] == "repeat" for item in outcomes)
+        for i in range(97):
+            engine.invoke(f"query-{i}", "cache_size", expected_profile_version=version)
+        _wait_until(lambda: len(outcomes) == 101)
+        send("一次")
+        _wait_until(lambda: len(outcomes) == 102)
+        assert outcomes[-1]["error_type"] == "Expired"
+        engine.invoke("history", "history_page", expected_profile_version=version)
+        _wait_until(lambda: len(outcomes) == 103)
+        assert [m["content"] for m in outcomes[-1]["value"]["messages"] if m["role"] == "user"] == ["一次"]
+    finally:
+        release.set()
+        engine.request_shutdown()
+        assert engine.wait(8000)
 
 
 def test_main_shutdown_never_terminates_and_waits_for_local_settlement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

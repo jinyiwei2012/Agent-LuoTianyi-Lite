@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import json
 import logging
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +41,11 @@ class EngineThread(QThread):
         self._startup_task: asyncio.Task[dict[str, Any]] | None = None
         self._core_shutdown_task: asyncio.Task[None] | None = None
         self._startup_cancel_sent = False
+        # 以下状态只在后台事件循环内读写。成功和失败都重放，淘汰后拒绝重复执行。
+        self._operation_profile: str | None = None
+        self._pending: dict[str, tuple[bytes, asyncio.Future]] = {}
+        self._completed: OrderedDict[str, tuple[bytes, dict]] = OrderedDict()
+        self._retired: set[str] = set()
 
     @property
     def shutdown_requested(self) -> bool:
@@ -183,38 +191,64 @@ class EngineThread(QThread):
     ) -> None:
         loop = self.loop
         core = self.core
+        request = {"id": op_id, "profile_version": expected_profile_version}
         if loop is None or core is None or not loop.is_running():
-            self.result.emit({"id": op_id, "ok": False, "error": "后台服务尚未就绪", "error_type": "NotReady"})
+            self.result.emit({**request, "ok": False, "error": "后台服务尚未就绪", "error_type": "NotReady"})
             return
         kwargs = kwargs or {}
 
         async def call() -> None:
+            version = core.profile.version
+            if expected_profile_version is not None and expected_profile_version != version:
+                self.result.emit({**request, "ok": False, "error": "档案已切换，操作已取消", "error_type": "ProfileChanged"})
+                return
+            request["profile_version"] = version
+            if version != self._operation_profile:
+                self._operation_profile = version
+                self._pending.clear()
+                self._completed.clear()
+                self._retired.clear()
+            if not op_id or op_id in self._retired:
+                self.result.emit({**request, "ok": False, "error": "操作编号无效或已过期", "error_type": "Expired"})
+                return
+            # 仅保留摘要，避免把密钥和请求正文留在去重记录中。
+            digest = hashlib.sha256(json.dumps([method, args, kwargs], sort_keys=True, default=repr).encode()).digest()
+            entry = self._pending.get(op_id) or self._completed.get(op_id)
+            if entry:
+                previous, result = entry
+                if digest != previous:
+                    self.result.emit({**request, "ok": False, "error": "同一操作编号的参数不一致", "error_type": "Conflict"})
+                else:
+                    self.result.emit(await asyncio.shield(result) if isinstance(result, asyncio.Future) else result)
+                return
+            future = loop.create_future()
+            self._pending[op_id] = digest, future
             try:
-                # 在真正调度到核心前检查档案版本，检查与 target 调用之间没有 await。
-                if expected_profile_version is not None and core.profile.version != expected_profile_version:
-                    self.result.emit(
-                        {
-                            "id": op_id,
-                            "ok": False,
-                            "error": "档案已切换，操作已取消",
-                            "error_type": "ProfileChanged",
-                        }
-                    )
-                    return
                 target = COMMANDS[method]
                 value = target(core, *args, **kwargs)
                 if inspect.isawaitable(value):
                     value = await value
-                self.result.emit({"id": op_id, "ok": True, "value": value})
+                response = {**request, "ok": True, "value": value}
+            except asyncio.CancelledError:
+                response = {**request, "ok": False, "error": "操作已取消", "error_type": "Cancelled"}
             except Exception as exc:  # noqa: BLE001
                 message = str(exc).strip() or type(exc).__name__
                 log.info("命令 %s 失败：%s", method, message)
-                self.result.emit({"id": op_id, "ok": False, "error": message, "error_type": type(exc).__name__})
+                response = {**request, "ok": False, "error": message, "error_type": type(exc).__name__}
+            future.set_result(response)
+            if self._operation_profile == version:
+                self._pending.pop(op_id, None)
+                self._completed[op_id] = digest, response
+                if len(self._completed) > 96:
+                    self._retired.add(self._completed.popitem(last=False)[0])
+            self.result.emit(response)
 
+        operation = call()
         try:
-            asyncio.run_coroutine_threadsafe(call(), loop)
+            asyncio.run_coroutine_threadsafe(operation, loop)
         except RuntimeError as exc:
-            self.result.emit({"id": op_id, "ok": False, "error": f"后台循环不可用：{exc}", "error_type": type(exc).__name__})
+            operation.close()
+            self.result.emit({**request, "ok": False, "error": f"后台循环不可用：{exc}", "error_type": type(exc).__name__})
 
     def request_shutdown(self) -> None:
         """请求核心有序退出；启动期间也立即唤醒退出处理并取消/排空启动，重复请求幂等。"""
