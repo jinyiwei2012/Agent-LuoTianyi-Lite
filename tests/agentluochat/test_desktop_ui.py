@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -516,6 +518,58 @@ def test_call_records_readonly_result_separate_and_fenced_pagination(window_fact
     assert all(call["method"] in {"call_records", "bootstrap"} for call in engine.calls)
 
 
+def _wait_avatar_read(qt_app, settings):
+    deadline = time.monotonic() + 5
+    while not settings.choose_avatar_btn.isEnabled() and time.monotonic() < deadline:
+        time.sleep(0.005)
+        _pump(qt_app)
+    assert settings.choose_avatar_btn.isEnabled()
+
+
+@pytest.mark.parametrize("interrupt", ["switch", "close"])
+def test_avatar_decode_off_ui_thread_drops_stale_result(
+    window_factory, qt_app, monkeypatch, tmp_path, interrupt
+):
+    from PySide6.QtCore import QThreadPool
+
+    source = tmp_path / "profile-a.png"
+    Image.new("RGB", (64, 64), "pink").save(source)
+    window, engine = window_factory(make_boot([], profile_version="A"))
+    settings = _open_settings(window, qt_app)
+    entered = threading.Event()
+    release = threading.Event()
+    threads = []
+    opened = []
+
+    def read(path):
+        threads.append(threading.get_ident())
+        entered.set()
+        assert release.wait(5)
+        return load_avatar_image(path)
+
+    monkeypatch.setattr(settings_module.QFileDialog, "getOpenFileName", lambda *_: (str(source), "图片"))
+    monkeypatch.setattr(settings_module, "load_avatar_image", read)
+    monkeypatch.setattr(AvatarCropDialog, "exec", lambda *_: opened.append(True))
+    try:
+        settings.choose_avatar_btn.click()
+        assert entered.wait(5)
+        assert threads[0] != threading.get_ident()
+        assert not settings.choose_avatar_btn.isEnabled()
+        if interrupt == "switch":
+            engine.event_received.emit({"type": "profile.changed", "version": "B"})
+            engine.respond(engine.take("bootstrap"), value=make_boot([], profile_version="B"))
+            assert window.applied_profile_version == "B"
+        else:
+            settings.close()
+            settings.show()
+    finally:
+        release.set()
+        assert QThreadPool.globalInstance().waitForDone(5000)
+    _pump(qt_app)
+    assert settings.choose_avatar_btn.isEnabled()
+    assert not opened and not engine.pending("set_avatar")
+
+
 def test_avatar_crop_controls_bounds_exif_and_cancel_vs_confirm(window_factory, qt_app, monkeypatch, tmp_path) -> None:
     source = tmp_path / "avatar.png"
     image = Image.new("RGB", (80, 40), (20, 20, 20))
@@ -598,7 +652,7 @@ def test_avatar_crop_controls_bounds_exif_and_cancel_vs_confirm(window_factory, 
 
     monkeypatch.setattr(AvatarCropDialog, "exec", fake_exec)
     settings.choose_avatar_btn.click()
-    _pump(qt_app)
+    _wait_avatar_read(qt_app, settings)
     assert len(opened) == 1
     req = engine.take("set_avatar")
     assert req["args"] == (str(source),)
@@ -616,7 +670,7 @@ def test_avatar_crop_controls_bounds_exif_and_cancel_vs_confirm(window_factory, 
     engine.calls.clear()
     monkeypatch.setattr(AvatarCropDialog, "exec", lambda self: QDialog.DialogCode.Rejected)
     settings.choose_avatar_btn.click()
-    _pump(qt_app)
+    _wait_avatar_read(qt_app, settings)
     assert engine.calls == []
 
     # 超限文件和坏文件在打开对话框前拒绝，不调用 Core，也不构造裁剪对话框
@@ -636,7 +690,7 @@ def test_avatar_crop_controls_bounds_exif_and_cancel_vs_confirm(window_factory, 
             staticmethod(lambda *args, _p=bad_path, **kwargs: (str(_p), "图片")),
         )
         settings.choose_avatar_btn.click()
-        _pump(qt_app)
+        _wait_avatar_read(qt_app, settings)
     assert constructed == []
     assert len(warnings) == 2
     assert engine.calls == []
@@ -1063,7 +1117,7 @@ def test_avatar_crop_confirmation_cross_profile_is_cancelled(window_factory, qt_
 
     monkeypatch.setattr(AvatarCropDialog, "exec", fake_exec)
     settings.choose_avatar_btn.click()
-    _pump(qt_app)
+    _wait_avatar_read(qt_app, settings)
     assert not any(call["method"] == "set_avatar" for call in engine.calls)
     assert window.status_label.text() == "档案已切换，请重新确认"
 
@@ -1549,7 +1603,7 @@ def test_avatar_crop_dialog_releases_children_and_images_after_cancel(window_fac
     monkeypatch.setattr(AvatarCropDialog, "exec", fake_exec)
     for _ in range(4):
         settings.choose_avatar_btn.click()
-        _pump(qt_app)
+        _wait_avatar_read(qt_app, settings)
     gc.collect()
     _pump(qt_app)
     gc.collect()

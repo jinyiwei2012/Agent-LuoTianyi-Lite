@@ -170,6 +170,119 @@ def test_bootstrap_failure_disables_actions_and_retry_recovers_new_profile(windo
     assert send["expected_profile_version"] == "C"
 
 
+@pytest.mark.parametrize("method", ["set_tts_consent", "verify_model", "clear_model_key", "clear_cache", "save_one_key"])
+@pytest.mark.parametrize("event_delivered", [True, False])
+def test_settings_confirmation_is_bound_to_original_profile(
+    window_factory, qt_app, monkeypatch, method, event_delivered
+) -> None:
+    window, engine = window_factory(dui.make_boot([], profile_version="A"))
+    settings = _open_settings(window, qt_app)
+    settings.one_key.setText("test-only")
+    engine.calls.clear()
+
+    def confirm(*args):
+        if event_delivered:
+            engine.event_received.emit({"type": "profile.changed", "version": "B"})
+            boot_b = dui.make_boot([], profile_version="B")
+            boot_b["settings"]["tts_consent"] = True
+            engine.respond(engine.take("bootstrap"), value=boot_b)
+        else:
+            # 同索引确认的延迟通知场景，后台必须能看到最初的 A。
+            window._boot_profile_version = "B"
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    actions = {
+        "set_tts_consent": lambda: settings._toggle_tts_consent(True),
+        "verify_model": lambda: settings._verify_model("chat"),
+        "clear_model_key": lambda: settings._clear_model_key("chat"),
+        "clear_cache": settings._clear_cache,
+        "save_one_key": settings._save_one_key,
+    }
+    actions[method]()
+    dui._pump(qt_app)
+    if event_delivered:
+        assert window.applied_profile_version == "B"
+        assert not engine.pending(method)
+        assert settings.tts_consent.isChecked()
+    else:
+        assert engine.take(method)["expected_profile_version"] == "A"
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_late_settings_results_cannot_change_new_profile(window_factory, qt_app, monkeypatch, ok) -> None:
+    window, engine = window_factory(dui.make_boot([], profile_version="A"))
+    settings = _open_settings(window, qt_app)
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[1:]))
+    settings.pref_address.setText("旧档案改名")
+    settings._save_preferences()
+    key = settings._model_rows["chat"]["key"]
+    key.setText("draft-A")
+    settings._save_model("chat")
+    settings._toggle_auto_read(False)
+    settings._volume_save()
+    settings._toggle_proactive(False)
+    pending = [
+        engine.take(name) for name in (
+            "save_preferences", "save_manual_model", "set_auto_read", "set_volume", "set_proactive", "cache_size",
+        )
+    ]
+    assert all(call["expected_profile_version"] == "A" for call in pending)
+
+    engine.event_received.emit({"type": "profile.changed", "version": "B"})
+    boot = dui.make_boot([], profile_version="B")
+    boot["preferences"]["address"] = "新档案B昵称"
+    engine.respond(engine.take("bootstrap"), value=boot)
+    engine.respond(engine.take("cache_size", -1), value=2048)
+    key.setText("draft-B")
+    window.set_status("新档案就绪")
+    for call in pending:
+        value = {"address": "旧档案改名"} if call["method"] == "save_preferences" else 1024
+        engine.respond(call, ok=ok, value=value, error="旧档案保存失败")
+    dui._pump(qt_app)
+    assert warnings == []
+    assert window.boot["preferences"]["address"] == settings.pref_address.text() == "新档案B昵称"
+    assert settings.pref_status.text() == ""
+    assert key.text() == "draft-B"
+    assert "2.0 KB" in settings.cache_label.text()
+    assert window.status_label.text() == "新档案就绪"
+
+    # 当前档案的成功与失败仍需反馈。
+    settings.pref_address.setText("新称呼")
+    settings._save_preferences()
+    engine.respond(engine.take("save_preferences"), ok=ok, error="本次失败")
+    assert window.boot["preferences"]["address"] == ("新称呼" if ok else "新档案B昵称")
+    assert warnings == ([] if ok else [("保存失败", "本次失败")])
+
+
+def test_settings_error_does_not_overwrite_reload_status_during_warning(window_factory, qt_app, monkeypatch) -> None:
+    window, engine = window_factory(dui.make_boot([], profile_version="A"))
+    settings = _open_settings(window, qt_app)
+
+    def warn(*args):
+        engine.event_received.emit({"type": "profile.changed", "version": "B"})
+
+    monkeypatch.setattr(QMessageBox, "warning", warn)
+    settings._toggle_auto_read(False)
+    engine.respond(engine.take("set_auto_read"), ok=False, error="A 档案保存失败")
+    assert not window.profile_ready
+    assert "正在切换档案" in window.status_label.text()
+
+
+def test_settings_ignores_result_with_another_profile_version(window_factory, qt_app) -> None:
+    window, engine = window_factory(dui.make_boot([], profile_version="B"))
+    settings = _open_settings(window, qt_app)
+    settings.pref_address.setText("待保存的称呼")
+    settings._save_preferences()
+    call = engine.take("save_preferences")
+    engine.result.emit({
+        "id": call["id"], "profile_version": "A", "ok": True, "value": {"address": "其他档案的称呼"},
+    })
+    assert window.boot["preferences"]["address"] == ""
+    assert settings.pref_status.text() == ""
+
+
 def test_delayed_profile_event_index_uses_captured_version_envelope(window_factory, qt_app, monkeypatch) -> None:
     state_a = {
         "state": "error", "build_active": False, "enabled": True,

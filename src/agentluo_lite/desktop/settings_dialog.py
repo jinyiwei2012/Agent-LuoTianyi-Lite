@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QObject, QSize, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QDialog,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
 from agentluo_lite.desktop.avatar_crop_dialog import AvatarCropDialog, AvatarImageError, load_avatar_image
 from agentluo_lite.desktop.styles import PRIMARY_BUTTON_STYLE, SETTINGS_STYLE, TITLE_STYLE
 from agentluo_lite.desktop.view_state import memory_live, normalize_memory_state
+from agentluo_lite.desktop.widgets import avatar_pixmap
 from agentluo_lite.infrastructure.models.registry import PURPOSES, purpose_spec
 
 from .settings.archive import build_archive_tab
@@ -46,12 +48,44 @@ STATE_TEXT = {
     "error": "上次建立失败，需要重新确认建立",
     "ready": "长期回忆可用",
 }
+
+
+@dataclass(frozen=True)
+class _ProfileAction:
+    callback_epoch: int
+    profile_epoch: int | None
+    version: str | None
+
+
+class _AvatarRead(QObject):
+    """工作线程只解码 QImage，不持有窗口或操作控件。"""
+
+    finished = Signal(object, object, str)
+
+    def __init__(self, action: _ProfileAction, path: str) -> None:
+        super().__init__()
+        self.action = action
+        self.path = path
+
+    def run(self) -> None:
+        try:
+            image = load_avatar_image(self.path)
+        except AvatarImageError as exc:
+            self.finished.emit(self, None, str(exc))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("头像解码失败：%s", type(exc).__name__)
+            self.finished.emit(self, None, "无法解码头像，请尝试其他图片")
+        else:
+            self.finished.emit(self, image, "")
+
+
 class SettingsDialog(QDialog):
     def __init__(self, host: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.host = host
         self._callback_epoch = 0
         self._memory_action_seq = 0
+        self._avatar_read: _AvatarRead | None = None
         self.memory_dialog: Any = None
         self.setWindowTitle("设置")
         self.resize(900, 720)
@@ -200,29 +234,25 @@ class SettingsDialog(QDialog):
         if memory_live(self.host.memory_state or {}):
             QMessageBox.information(self, "索引正在建立", "请等待完成或取消后再使用 OneKey。")
             return
-        epoch = self._callback_epoch
         counts = (self.host.memory_state or {}).get("counts") or {}
         voice = (
             "自动朗读会发送台词，优先复用活泼音色。没有可用绑定时会上传随包独白，在百炼创建并保留音色。"
             if ws else "未填写业务空间编号，本次不开启语音朗读。"
         )
-        answer = QMessageBox.question(
-            self, "确认一键启用",
+        action = self._profile_action()
+        if not self._confirm(
+            action, "确认一键启用",
             "将用同一把百炼密钥覆盖六项模型配置，清空验证状态，开启图片理解、主动发言和长期回忆。密钥加密保存在本机。\n\n"
             "聊天、图片和选入的记忆将按需发送到百炼。"
             f"当前档案有 {counts.get('items', 0)} 条个人记忆。若无有效索引，会在后台发送个人记忆和建立期间新增的内容进行向量化。"
             "检索时会发送查询和候选记忆进行重排。\n\n"
             f"{voice}\n\n初始化和后续调用都可能计费，驻留托盘时也可能调用。确定启用吗？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes or epoch != self._callback_epoch or not self._profile_ready():
+        ):
             return
         self.save_one.setEnabled(False)
         self.save_one.setText("正在启用…")
 
         def done(payload):
-            if epoch != self._callback_epoch:
-                return
             self.save_one.setEnabled(True)
             self.save_one.setText("一键启用")
             if payload and payload.get("ok"):
@@ -233,7 +263,7 @@ class SettingsDialog(QDialog):
             else:
                 self._error("一键配置未完成", payload)
 
-        self.host.call("save_one_key", (key, ws), {"activate": True}, done)
+        self._submit(action, "save_one_key", (key, ws), {"activate": True}, done)
 
     def _row_payload(self, purpose: str) -> dict[str, Any]:
         spec = purpose_spec(purpose)
@@ -274,7 +304,7 @@ class SettingsDialog(QDialog):
             else:
                 self._error("保存失败", payload)
 
-        self.host.call("save_manual_model", (purpose,), fields, done)
+        self._submit(self._profile_action(), "save_manual_model", (purpose,), fields, done)
 
     def _verify_model(self, purpose: str) -> None:
         if not self._ensure_profile_ready():
@@ -283,12 +313,12 @@ class SettingsDialog(QDialog):
             QMessageBox.information(self, "尚未授权", "请先允许上传台词和参考音频，再验证语音合成。")
             return
         label = purpose_spec(purpose).label
-        answer = QMessageBox.question(
-            self, "验证模型（可能计费）",
+        action = self._profile_action()
+        if not self._confirm(
+            action, "验证模型（可能计费）",
             f"将使用已保存的配置向服务商发出一次真实的“{label}”请求来验证可用性，可能产生费用。\n"
             "验证前不会自动换服务、模型或密钥。确定继续吗？",
-        )
-        if answer != QMessageBox.StandardButton.Yes:
+        ):
             return
 
         def done(payload):
@@ -301,37 +331,37 @@ class SettingsDialog(QDialog):
             else:
                 self._error("验证失败", payload)
 
-        self.host.call("verify_model", (purpose,), {}, done)
+        self._submit(action, "verify_model", (purpose,), {}, done)
 
     def _clear_model_key(self, purpose: str) -> None:
         if not self._ensure_profile_ready():
             return
         label = purpose_spec(purpose).label
-        answer = QMessageBox.question(self, "清除密钥", f"确定清除“{label}”已保存的 API Key 吗？")
-        if answer != QMessageBox.StandardButton.Yes:
+        action = self._profile_action()
+        if not self._confirm(action, "清除密钥", f"确定清除“{label}”已保存的 API Key 吗？"):
             return
-        self.host.call("clear_model_key", (purpose,), {}, lambda payload: None if payload and payload.get("ok") else self._error("清除失败", payload))
+        self._submit(action, "clear_model_key", (purpose,), {}, lambda payload: None if payload and payload.get("ok") else self._error("清除失败", payload))
 
     def _toggle_auto_read(self, checked: bool) -> None:
         if not self._ensure_profile_ready():
             return
-        self.host.call("set_auto_read", (bool(checked),), {}, lambda payload: None if payload and payload.get("ok") else self._error("保存失败", payload))
+        self._submit(self._profile_action(), "set_auto_read", (bool(checked),), {}, self._on_save_result)
 
     def _toggle_tts_consent(self, checked: bool) -> None:
         if not self._ensure_profile_ready():
             return
-        if checked:
-            answer = QMessageBox.question(
-                self, "启用语音合成确认",
-                "验证与朗读会上传台词，可能产生费用。Flash 首次使用时会上传随包的活泼独白，在你的百炼空间创建并保留音色。"
-                "更换密钥或空间可能重新创建。关闭授权或清理缓存不会删除云端音色。旧版 Next 每次上传参考音频。\n\n确定启用吗？",
-            )
-            if answer != QMessageBox.StandardButton.Yes:
+        action = self._profile_action()
+        if checked and not self._confirm(
+            action, "启用语音合成确认",
+            "验证与朗读会上传台词，可能产生费用。Flash 首次使用时会上传随包的活泼独白，在你的百炼空间创建并保留音色。"
+            "更换密钥或空间可能重新创建。关闭授权或清理缓存不会删除云端音色。旧版 Next 每次上传参考音频。\n\n确定启用吗？",
+        ):
+            if self._action_current(action):
                 self.tts_consent.blockSignals(True)
                 self.tts_consent.setChecked(False)
                 self.tts_consent.blockSignals(False)
-                return
-        self.host.call("set_tts_consent", (bool(checked),), {}, lambda payload: None if payload and payload.get("ok") else self._error("保存失败", payload))
+            return
+        self._submit(action, "set_tts_consent", (bool(checked),), {}, self._on_save_result)
 
     def _volume_moving(self, value: int) -> None:
         self.volume_label.setText(f"{value}%")
@@ -341,7 +371,7 @@ class SettingsDialog(QDialog):
         if not self._ensure_profile_ready():
             return
         value = self.volume.value() / 100.0
-        self.host.call("set_volume", (value,), {}, lambda payload: None if payload and payload.get("ok") else self._error("保存失败", payload))
+        self._submit(self._profile_action(), "set_volume", (value,), {}, self._on_save_result)
 
     # ================================================================== 偏好与头像
     def _refresh_preferences(self) -> None:
@@ -356,11 +386,9 @@ class SettingsDialog(QDialog):
     def refresh_avatar(self) -> None:
         avatar = self.host.avatar or {}
         path = str(avatar.get("path") or "")
-        pix = QPixmap(path) if avatar.get("configured") and path else QPixmap()
+        pix = avatar_pixmap(path, 80) if avatar.get("configured") else QPixmap()
         if not pix.isNull():
-            pix = pix.scaled(80, 80, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
             self.avatar_preview.setPixmap(pix)
-            self.avatar_preview.setText("")
         else:
             self.avatar_preview.setPixmap(QPixmap())
             self.avatar_preview.setText("未设置头像")
@@ -383,35 +411,55 @@ class SettingsDialog(QDialog):
             else:
                 self._error("保存失败", payload)
 
-        self.host.call("save_preferences", (patch,), {}, done)
+        self._submit(self._profile_action(), "save_preferences", (patch,), {}, done)
 
     def _choose_avatar(self) -> None:
-        if not self._profile_ready():
-            self.host.set_status("档案正在切换或载入失败，请稍后再试")
+        if not self._ensure_profile_ready() or self._avatar_read is not None:
             return
+        action = self._profile_action()
         path, _ = QFileDialog.getOpenFileName(self, "选择头像图片", "", "图片 (*.png *.jpg *.jpeg *.webp *.bmp *.gif)")
-        if not path:
+        if not path or not self._action_current(action):
             return
-        try:
-            image = load_avatar_image(path)
-        except AvatarImageError as exc:
-            QMessageBox.warning(self, "无法选择头像", str(exc))
-            self.host.set_status("头像图片未通过校验：" + str(exc))
+        job = _AvatarRead(action, path)
+        job.finished.connect(self._avatar_loaded, Qt.ConnectionType.QueuedConnection)
+        self._avatar_read = job
+        self._update_avatar_buttons()
+        QThreadPool.globalInstance().start(job.run)
+
+    def _update_avatar_buttons(self) -> None:
+        enabled = self._profile_ready() and self._avatar_read is None
+        self.choose_avatar_btn.setEnabled(enabled)
+        self.choose_avatar_btn.setText("正在读取图片…" if self._avatar_read else "选择并裁剪头像…")
+        self.reset_avatar_btn.setEnabled(enabled)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+        if self._avatar_read is not None:
+            self._avatar_read = None
+            self._update_avatar_buttons()
+
+    @Slot(object, object, str)
+    def _avatar_loaded(self, job: _AvatarRead, image, error: str) -> None:
+        if self._avatar_read is not job:
             return
-        profile_epoch = getattr(self.host, "profile_epoch", None)
-        callback_epoch = self._callback_epoch
-        crop_dialog = AvatarCropDialog(image, path, self)
+        self._avatar_read = None
+        self._update_avatar_buttons()
+        action = job.action
+        if not self.isVisible() or not self._action_current(action):
+            return
+        if error:
+            self.host.set_status("头像图片未通过校验：" + error)
+            QMessageBox.warning(self, "无法选择头像", error)
+            return
+        crop_dialog = AvatarCropDialog(image, job.path, self)
         image = None
         try:
-            if crop_dialog.exec() != QDialog.DialogCode.Accepted:
-                self.host.set_status("已取消头像裁剪，现有头像未改变。")
-                return
-            if (
-                not self._profile_ready()
-                or (profile_epoch is not None and getattr(self.host, "profile_epoch", None) != profile_epoch)
-                or self._callback_epoch != callback_epoch
-            ):
+            result = crop_dialog.exec()
+            if not self._action_current(action):
                 self.host.set_status("档案已切换，请重新确认")
+                return
+            if result != QDialog.DialogCode.Accepted:
+                self.host.set_status("已取消头像裁剪，现有头像未改变。")
                 return
             crop = crop_dialog.crop_spec()
         finally:
@@ -426,10 +474,6 @@ class SettingsDialog(QDialog):
                 crop_dialog.deleteLater()
 
         def done(payload):
-            if self._callback_epoch != callback_epoch or not self._profile_ready():
-                return
-            if profile_epoch is not None and getattr(self.host, "profile_epoch", None) != profile_epoch:
-                return
             if payload and payload.get("ok"):
                 self.host.avatar = payload.get("value") or {}
                 self.refresh_avatar()
@@ -437,27 +481,21 @@ class SettingsDialog(QDialog):
             else:
                 self._error("设置头像失败", payload)
 
-        self.host.call("set_avatar", (path,), {"crop": crop}, done)
+        self._submit(action, "set_avatar", (job.path,), {"crop": crop}, done)
 
     def _reset_avatar(self) -> None:
-        if not self._profile_ready():
-            self.host.set_status("档案正在切换或载入失败，请稍后再试")
+        if not self._ensure_profile_ready():
             return
-        profile_epoch = getattr(self.host, "profile_epoch", None)
-        callback_epoch = self._callback_epoch
+        action = self._profile_action()
 
         def done(payload):
-            if self._callback_epoch != callback_epoch or not self._profile_ready():
-                return
-            if profile_epoch is not None and getattr(self.host, "profile_epoch", None) != profile_epoch:
-                return
             if payload and payload.get("ok"):
                 self.host.avatar = payload.get("value") or {}
                 self.refresh_avatar()
             else:
                 self._error("恢复默认头像失败", payload)
 
-        self.host.call("reset_avatar", (), {}, done)
+        self._submit(action, "reset_avatar", (), {}, done)
 
     # ================================================================== 主动发言与长期回忆
     def _profile_ready(self) -> bool:
@@ -470,16 +508,49 @@ class SettingsDialog(QDialog):
         self.host.set_status("档案正在切换或载入失败，请稍后再试")
         return False
 
+    def _profile_action(self) -> _ProfileAction:
+        return _ProfileAction(
+            self._callback_epoch, getattr(self.host, "profile_epoch", None),
+            getattr(self.host, "applied_profile_version", None) or None,
+        )
+
+    def _action_current(self, action: _ProfileAction) -> bool:
+        return (
+            self._profile_ready() and action.callback_epoch == self._callback_epoch
+            and action.profile_epoch == getattr(self.host, "profile_epoch", None)
+        )
+
+    def _confirm(self, action: _ProfileAction, title: str, message: str) -> bool:
+        # 模态弹窗仍会分派 Qt 事件，后台恢复可能已切换档案。
+        answer = QMessageBox.question(
+            self, title, message, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if not self._action_current(action):
+            self.host.set_status("档案已切换，请重新确认")
+            return False
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _submit(self, action: _ProfileAction, method: str, args: tuple, kwargs: dict, done) -> None:
+        def on_result(payload):
+            if not self._action_current(action):
+                return
+            if (payload or {}).get("profile_version", action.version) != action.version:
+                return
+            done(payload)
+
+        # 档案变更事件可能尚未到达界面，命令始终带确认前的版本交给后台复核。
+        if self._action_current(action):
+            self.host.call(method, args, kwargs, on_result, expected_profile_version=action.version)
+
+    def _on_save_result(self, payload: dict[str, Any]) -> None:
+        if not payload or not payload.get("ok"):
+            self._error("保存失败", payload)
+
     def update_profile_availability(self) -> None:
         ready = self._profile_ready()
-        for widget in (
-
-            getattr(self, "calls_btn", None),
-            getattr(self, "choose_avatar_btn", None),
-            getattr(self, "reset_avatar_btn", None),
-        ):
-            if widget is not None:
-                widget.setEnabled(ready)
+        self._update_avatar_buttons()
+        self.calls_btn.setEnabled(ready)
         self._refresh_archive()
         refresh_history = getattr(self, "refresh_history_btn", None)
         if refresh_history is not None:
@@ -489,11 +560,14 @@ class SettingsDialog(QDialog):
 
     def invalidate_callbacks(self) -> None:
         """档案切换或重新载入时作废在途界面回调，避免旧任务终态覆盖新状态。"""
+        self.pref_status.clear()
+        self.cache_label.setText("正在统计…")
         self.one_key.clear()
         self.one_workspace.clear()
         self.tts_workspace.clear()
         self.save_one.setEnabled(True)
         self.save_one.setText("一键启用")
+        self._avatar_read = None
         self._callback_epoch += 1
         self._memory_action_seq += 1
         if self.memory_dialog is not None:
@@ -508,15 +582,9 @@ class SettingsDialog(QDialog):
         if hasattr(self, "build_index_btn"):
             self.update_profile_availability()
 
-    def _begin_memory_action(self) -> tuple[int, int, Any]:
+    def _begin_memory_action(self) -> int:
         self._memory_action_seq += 1
-        return (self._callback_epoch, self._memory_action_seq, getattr(self.host, "profile_epoch", None))
-
-    def _memory_action_current(self, token: tuple[int, int, Any]) -> bool:
-        epoch, seq, profile_epoch = token
-        if epoch != self._callback_epoch or seq != self._memory_action_seq:
-            return False
-        return profile_epoch == getattr(self.host, "profile_epoch", None)
+        return self._memory_action_seq
 
     def _refresh_behaviour(self) -> None:
         settings = self.host.boot.get("settings") or {}
@@ -582,7 +650,7 @@ class SettingsDialog(QDialog):
     def _toggle_proactive(self, checked: bool) -> None:
         if not self._ensure_profile_ready():
             return
-        self.host.call("set_proactive", (bool(checked),), {}, lambda payload: None if payload and payload.get("ok") else self._error("保存失败", payload))
+        self._submit(self._profile_action(), "set_proactive", (bool(checked),), {}, self._on_save_result)
 
     def _toggle_recall(self, checked: bool) -> None:
         if not self._ensure_profile_ready():
@@ -590,7 +658,7 @@ class SettingsDialog(QDialog):
         token = self._begin_memory_action()
 
         def done(payload):
-            if not self._memory_action_current(token) or not self._profile_ready():
+            if token != self._memory_action_seq:
                 return
             if not payload or not payload.get("ok"):
                 self._error("保存失败", payload)
@@ -603,7 +671,7 @@ class SettingsDialog(QDialog):
                 self.host.memory_state = value
                 self.host.refresh_memory()
 
-        self.host.call("set_recall_enabled", (bool(checked),), {}, done)
+        self._submit(self._profile_action(), "set_recall_enabled", (bool(checked),), {}, done)
 
     def _build_index(self) -> None:
         if not self._ensure_profile_ready():
@@ -616,24 +684,14 @@ class SettingsDialog(QDialog):
             QMessageBox.information(self, "提示", "索引正在建立中，请等待完成或先取消再重试。")
             return
         counts = state.get("counts") or {}
-        profile_epoch = getattr(self.host, "profile_epoch", None)
-        profile_version = str(getattr(self.host, "applied_profile_version", "") or "")
-        callback_epoch = self._callback_epoch
+        action = self._profile_action()
         state_before = dict(state)
-        answer = QMessageBox.question(
-            self, "确认建立索引（可能计费）",
+        if not self._confirm(
+            action, "确认建立索引（可能计费）",
             f"将把当前个人记忆正本（{counts.get('items', 0)} 条，{counts.get('chunks', 0)} 个分片）"
             "以及建立期间新增的个人记忆发给所选向量化服务，并调用重排服务用于后续召回；可能产生费用。\n"
             "只处理本地个人记忆，不上传曲库，不发送密钥到日志。确定现在建立/重建吗？",
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        if (
-            not self._profile_ready()
-            or (profile_epoch is not None and getattr(self.host, "profile_epoch", None) != profile_epoch)
-            or self._callback_epoch != callback_epoch
         ):
-            self.host.set_status("档案已切换，请重新确认")
             self.update_memory_ui()
             return
         current_state = normalize_memory_state(self.host.memory_state or {})
@@ -650,11 +708,10 @@ class SettingsDialog(QDialog):
         if callable(mark_pending):
             mark_pending()
 
-        expected_kwargs = {"expected_profile_version": profile_version} if profile_version else {}
-        expected_envelope = profile_version or None
+        expected_kwargs = {"expected_profile_version": action.version} if action.version else {}
 
         def done(payload):
-            if not self._memory_action_current(token) or not self._profile_ready():
+            if token != self._memory_action_seq:
                 return
             if payload and payload.get("ok") and (payload.get("value") or {}).get("started"):
                 self.memory_progress.setText("已开始后台建立索引，期间可以继续聊天。")
@@ -664,10 +721,7 @@ class SettingsDialog(QDialog):
                 self._error("无法建立索引", payload)
             self.host.refresh_memory()
 
-        self.host.call(
-            "start_build_index", (), expected_kwargs, done,
-            expected_profile_version=expected_envelope,
-        )
+        self._submit(action, "start_build_index", (), expected_kwargs, done)
 
     def _cancel_index(self) -> None:
         if not self._ensure_profile_ready():
@@ -679,11 +733,11 @@ class SettingsDialog(QDialog):
         token = self._begin_memory_action()
 
         def done(payload):
-            if not self._memory_action_current(token) or not self._profile_ready():
+            if token != self._memory_action_seq:
                 return
             self.host.refresh_memory()
 
-        self.host.call("cancel_build_index", (), {}, done)
+        self._submit(self._profile_action(), "cancel_build_index", (), {}, done)
 
     def _open_memory_list(self) -> None:
         from agentluo_lite.desktop.widgets import MemoryListDialog
@@ -765,22 +819,24 @@ class SettingsDialog(QDialog):
                 size = int(payload.get("value") or 0)
                 self.cache_label.setText(f"当前朗读缓存占用：{size / 1024 / 1024:.2f} MB" if size >= 1024 * 1024 else f"当前朗读缓存占用：{size / 1024:.1f} KB")
 
-        self.host.call("cache_size", (), {}, done)
+        self._submit(self._profile_action(), "cache_size", (), {}, done)
 
     def _clear_cache(self) -> None:
         if not self._ensure_profile_ready():
             return
-        answer = QMessageBox.question(self, "清理朗读缓存", "清理后将无法重播这些回复，也不会自动重新合成。确定清理吗？不会删除原图、语音原件、头像、聊天与记忆正本。")
-        if answer != QMessageBox.StandardButton.Yes:
+        action = self._profile_action()
+        if not self._confirm(action, "清理朗读缓存", "清理后将无法重播这些回复，也不会自动重新合成。确定清理吗？不会删除原图、语音原件、头像、聊天与记忆正本。"):
             return
 
         def done(payload):
             self.refresh_cache()
             if payload and payload.get("ok"):
                 freed = int((payload.get("value") or {}).get("freed") or 0)
-                self._status(f"已清理朗读缓存 {freed / 1024 / 1024:.2f} MB。")
+                failed = int((payload.get("value") or {}).get("failed") or 0)
+                notice = f"有 {failed} 个文件无法删除，请稍后重试。" if failed else ""
+                self._status(f"已清理朗读缓存 {freed / 1024 / 1024:.2f} MB。{notice}")
 
-        self.host.call("clear_cache", (), {}, done)
+        self._submit(action, "clear_cache", (), {}, done)
 
     # ================================================================== 通用
     def refresh_from_host(self) -> None:
@@ -795,5 +851,5 @@ class SettingsDialog(QDialog):
 
     def _error(self, title: str, payload: Any) -> None:
         error = str((payload or {}).get("error") or "未知错误")
-        QMessageBox.warning(self, title, error)
         self.host.set_status(f"{title}：{error}")
+        QMessageBox.warning(self, title, error)
