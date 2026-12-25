@@ -1,16 +1,40 @@
 package com.agentluo.probe
 
 import android.app.Activity
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.OpenableColumns
 import expo.modules.kotlin.Promise
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executors
 
+private data class ArchiveInfo(val size: Long? = null, val displayName: String = "")
+
+private fun archiveInfo(resolver: ContentResolver, uri: Uri): ArchiveInfo {
+    val columns = arrayOf(OpenableColumns.SIZE, OpenableColumns.DISPLAY_NAME)
+    try {
+        resolver.query(uri, columns, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val size = cursor.getColumnIndex(OpenableColumns.SIZE)
+                val name = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                return ArchiveInfo(
+                    if (size >= 0 && !cursor.isNull(size)) cursor.getLong(size).takeIf { it > 0 } else null,
+                    if (name >= 0) archiveDisplayName(cursor.getString(name)) else "",
+                )
+            }
+        }
+    } catch (_: RuntimeException) {
+        // 部分云端提供方不支持元数据查询，仍可按实际读取的字节数限制复制。
+    }
+    return ArchiveInfo()
+}
+
 class Documents(private val context: Context) {
-    private val root = File(context.cacheDir, "transfers").apply {
+    private val cache = context.cacheDir
+    private val root = File(cache, "transfers").apply {
         mkdirs()
         listFiles()?.filter { it.isFile }?.forEach { it.delete() }
     }
@@ -92,24 +116,20 @@ class Documents(private val context: Context) {
                     target.delete()
                     callback.resolve(true)
                 } else {
+                    val info = if (image) ArchiveInfo() else archiveInfo(resolver, uri)
+                    val copy = DocumentCopy(image, info.size) { cache.usableSpace }
                     resolver.openInputStream(uri)!!.use { input ->
-                        temp.outputStream().use { out ->
-                            val buffer = ByteArray(65536)
-                            var total = 0L
-                            while (true) {
-                                val count = input.read(buffer)
-                                if (count < 0) break
-                                total += count
-                                require(!image || total <= 32L * 1024 * 1024) { "图片过大" }
-                                out.write(buffer, 0, count)
-                            }
-                        }
+                        temp.outputStream().use { out -> copy.copy(input, out) }
                     }
-                    deliver { callback.resolve(temp.name) }
+                    deliver {
+                        if (image) callback.resolve(temp.name)
+                        else callback.resolve(mapOf("file" to temp.name, "displayName" to info.displayName))
+                    }
                 }
             } catch (e: Exception) {
                 temp.delete()
-                callback.reject("DOCUMENT", "文件读写或校验失败，请检查文件、权限和可用空间", null)
+                val reason = (e as? DocumentRejected)?.message ?: "文件读写或校验失败，请检查文件、权限和可用空间"
+                callback.reject("DOCUMENT", reason, null)
             }
         }
     }
