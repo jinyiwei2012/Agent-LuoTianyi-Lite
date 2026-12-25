@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Iterator
 
 from agentluo_lite.infrastructure.storage.archive_support import (
     ArchiveError,
@@ -13,16 +14,18 @@ from agentluo_lite.infrastructure.storage.archive_support import (
     _MEDIA_PATH_RE,
     _SHA_RE,
     _fields,
+    _hash_member,
     _list,
+    _member_blocks,
     _parse_materials,
     _read_json,
-    _read_members,
     _safe_name,
-    _sha256,
+    _scan_members,
     _text,
     _time,
     import_preferences,
 )
+from agentluo_lite.infrastructure.storage.upstream_json import read_upstream_data
 from agentluo_lite.infrastructure.textutil import PROFILE_LIMIT, SUMMARY_INPUT_LIMIT
 
 _DYNAMIC_POST_FIELDS = {
@@ -74,10 +77,34 @@ _CONVERSATION_FIELDS = ("uuid", "user_id", "character_id", "timestamp", "source"
 _CONTEXT_FIELDS = ("character_id", "context_summary", "context_memory_count", "maintenance_entry_id", "updated_at")
 
 
-def _validate_envelope(members: dict[str, bytes]) -> dict[str, Any]:
-    if "manifest.json" not in members or "data.json" not in members:
+def _read_upstream(path: Path) -> tuple[dict[str, Any], dict[str, str]]:
+    """不假定清单位于首项。只保留结构化记录和每个成员实际读到的摘要。"""
+    documents = {}
+
+    def inspect(name: str, handle: BinaryIO, size: int) -> str:
+        if name not in {"data.json", "manifest.json"}:
+            return _hash_member(handle, size)
+        digest = hashlib.sha256()
+
+        def blocks() -> Iterator[bytes]:
+            for block in _member_blocks(handle, size):
+                digest.update(block)
+                yield block
+
+        if name == "data.json":
+            documents[name] = read_upstream_data(blocks())
+        else:
+            documents[name] = _read_json(b"".join(blocks()))
+        return digest.hexdigest()
+
+    digests, _ = _scan_members(path, upstream=True, read=inspect)
+    return documents, digests
+
+
+def _validate_envelope(documents: dict[str, Any], digests: dict[str, str]) -> dict[str, Any]:
+    if "manifest.json" not in documents or "data.json" not in documents:
         raise ArchiveError("归档缺少 manifest.json 或 data.json")
-    manifest = _read_json(members["manifest.json"])
+    manifest = documents["manifest.json"]
     if not isinstance(manifest, dict) or manifest.get("format") != UPSTREAM_FORMAT:
         raise ArchiveError("不是原项目 v2 归档（format 不匹配）")
     if type(manifest.get("version")) is not int or manifest.get("version") != UPSTREAM_VERSION:
@@ -87,20 +114,19 @@ def _validate_envelope(members: dict[str, bytes]) -> dict[str, Any]:
     checksums = manifest.get("files")
     if not isinstance(checksums, dict) or "data.json" not in checksums:
         raise ArchiveError("manifest 缺少文件校验清单")
-    expected_names = set(members) - {"manifest.json"}
+    expected_names = set(digests) - {"manifest.json"}
     if set(checksums) != expected_names:
         raise ArchiveError("manifest 与归档文件不一致")
     for name, checksum in checksums.items():
         _safe_name(name)
         if not isinstance(checksum, str) or not _SHA_RE.match(checksum):
             raise ArchiveError("manifest 校验值格式非法")
-        if _sha256(members[name]) != checksum:
+        if digests[name] != checksum:
             raise ArchiveError(f"文件校验失败：{name}")
     warnings = manifest.get("warnings")
     if not isinstance(warnings, list) or not all(isinstance(item, str) for item in warnings):
         raise ArchiveError("manifest warnings 非法")
-    # 文件清单与摘要已核对。后续只需要解析结果及媒体，避免原始大文件常驻内存。
-    data = _read_json(members.pop("data.json"))
+    data = documents["data.json"]
     if not isinstance(data, dict):
         raise ArchiveError("data.json 格式非法")
     if data.get("format") != UPSTREAM_FORMAT or type(data.get("version")) is not int or data.get("version") != UPSTREAM_VERSION:
@@ -134,7 +160,7 @@ def _validate_envelope(members: dict[str, bytes]) -> dict[str, Any]:
     return {"manifest": manifest, "data": data, "warnings": warnings, "owner": owner, "rows": rows}
 
 
-def _inspect_media(rows: list[dict[str, Any]], members: dict[str, bytes], warnings: list[str]) -> dict[str, Any]:
+def _inspect_media(rows: list[dict[str, Any]], digests: dict[str, str], warnings: list[str]) -> dict[str, Any]:
     media_ids: set[str] = set()
     media_paths: set[str] = set()
     missing = 0
@@ -165,11 +191,11 @@ def _inspect_media(rows: list[dict[str, Any]], members: dict[str, bytes], warnin
         sha = row.get("sha256")
         if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
             raise ArchiveError("media 校验值非法")
-        if media_path not in members:
+        if media_path not in digests:
             raise ArchiveError("归档缺少声明的媒体文件")
-        if _sha256(members[media_path]) != sha:
+        if digests[media_path] != sha:
             raise ArchiveError("媒体文件校验失败")
-    if set(members) != {"manifest.json", *media_paths}:
+    if set(digests) != {"manifest.json", "data.json", *media_paths}:
         raise ArchiveError("归档包含未引用或缺失的文件")
     return {"media_ids": media_ids, "media_paths": media_paths, "missing": missing}
 
@@ -590,12 +616,12 @@ def upstream_context(data: dict[str, Any]) -> tuple[str, str]:
 
 def inspect_upstream_v2(path: Path) -> dict[str, Any]:
     """只读解析并校验原项目完整 v2 个人归档（仅 scope=all）。"""
-    members, _kind = _read_members(path, upstream=True)
-    envelope = _validate_envelope(members)
+    documents, digests = _read_upstream(path)
+    envelope = _validate_envelope(documents, digests)
     data = envelope["data"]
     rows = envelope["rows"]
     warnings = list(envelope["warnings"])
-    media = _inspect_media(rows["media"], members, warnings)
+    media = _inspect_media(rows["media"], digests, warnings)
     conversations = _inspect_conversations(rows["conversations"], envelope["owner"], media["media_ids"])
     _inspect_contexts(rows["contexts"])
     description, summary = upstream_context(data)
@@ -628,7 +654,8 @@ def inspect_upstream_v2(path: Path) -> dict[str, Any]:
         "kind": "upstream",
         "manifest": envelope["manifest"],
         "data": data,
-        "members": members,
+        "path": Path(path),
+        "digests": digests,
         "warnings": warnings,
         "counts": counts,
         "media_missing": media["missing"],
