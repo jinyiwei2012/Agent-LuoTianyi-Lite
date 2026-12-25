@@ -1950,6 +1950,21 @@ def test_settings_modes_help_and_separate_cache_tab(window_factory, qt_app):
     _pump(qt_app)
     assert qt_app.activeModalWidget() is None
 
+    for title, topics in (
+        ("动态、日记与托盘", ("退出程序", "程序运行")),
+        ("数据发送范围", ("聊天", "功能", "图片", "语音合成", "向量化", "重排", "计费")),
+    ):
+        button = next(b for b in tabs.currentWidget().findChildren(QToolButton)
+                      if b.accessibleName() == title + "的说明")
+        button.click()
+        _pump(qt_app)
+        popup = qt_app.activeModalWidget()
+        text = popup.findChild(QLabel).text()
+        popup.accept()
+        _pump(qt_app)
+        for topic in topics:
+            assert topic in text
+
 
 def test_replay_button_keeps_wrapped_reply_visible(qt_app):
     from agentluo_lite.desktop.widgets import HistoryList
