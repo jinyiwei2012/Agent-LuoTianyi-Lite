@@ -4,6 +4,10 @@
 
 当前需求和验收标准见[产品需求文档](../开发进程文档/PRD/AgentluoChat-Lite/PRD.md)和[功能规格说明](../开发进程文档/SPEC/AgentluoChat-Lite/SPEC.md)。
 
+## 两端候选包
+
+[第二阶段候选包核验](verification/lite-candidates-phase2.md)记录 Windows 和 Android 测试包的构建来源、文件校验值、回归结果和待验收范围。
+
 ## 六模块重构
 
 [重构规格](REFACTOR.md)记录模块职责、依赖关系、六个实施阶段和验收场景。对应的第 17 至 22 号拉取请求已合入 `feat/agentluochat-lite`，最终合并提交为 `d5e8e8d`。

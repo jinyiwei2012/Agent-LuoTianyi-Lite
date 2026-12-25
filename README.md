@@ -13,7 +13,7 @@ Android 移植版位于 [mobile](mobile/)，复用本地 Python 核心，采用�
 
 ## 快速开始（开发/本机运行）
 
-环境：Windows 10/11 x64、Python 3.10、PySide6 6.9+、PyOpenGL、ChromaDB 1.x、`live2d-py` 0.7.0.4（Windows）。
+Windows x64 候选包使用 Python 3.13.18、PySide6 6.12.1、PyOpenGL 4.0.0、ChromaDB 1.5.9 和 `live2d-py` 0.7.0.4。共享代码保持 Python 3.10 语法兼容。新环境推荐 3.13，维护状态见 [Python 版本表](https://devguide.python.org/versions/)。
 
 ```powershell
 # 在已安装依赖的 conda 环境（示例：agent）中
@@ -27,7 +27,7 @@ agentluo-lite
 `python -m agentluo_lite` 默认把仓库根（或 PyInstaller 可执行文件所在目录）作为安装根；`--root <目录>` 或环境变量 `AGENTLUO_CHAT_ROOT` 可覆盖。
 首次启动可选择：空白起步、导入原项目 v2 完整包、恢复 Lite 整档备份（之后只要档案仍为空，也可在设置→档案与备份中重新进入导入）。
 
-开发环境若卡在创建 Qt 应用、且 `QLibraryInfo` 的平台插件路径与 PySide6 实际安装目录不一致，请在**该次启动进程**中将 `QT_QPA_PLATFORM_PLUGIN_PATH` 指向 PySide6 包下的 `plugins/platforms`，`QT_PLUGIN_PATH` 指向 `plugins`。本轮原生冒烟在此显式环境下通过，未修改系统环境；发布构建仍需单独核验插件收集。
+开发环境若卡在创建 Qt 应用、且 `QLibraryInfo` 的平台插件路径与 PySide6 实际安装目录不一致，请在**该次启动进程**中将 `QT_QPA_PLATFORM_PLUGIN_PATH` 指向 PySide6 包下的 `plugins/platforms`，`QT_PLUGIN_PATH` 指向 `plugins`。独立验证发布包时请清除这些开发环境覆盖项。
 
 > 没有模型密钥也能启动、查看历史、管理档案与设置；此时输入框会提示先配置聊天模型。
 
@@ -126,7 +126,7 @@ Flash 等首块音频到达才显示文字与表情。聊天中用 `first_signal
 ```powershell
 python -m pytest tests/agentluochat -o addopts='' -q --tb=short
 python -m ruff check src/agentluo_lite scripts tools tests/agentluochat
-python -m compileall -q src/agentluo_lite tools scripts/launch_agentluochat_lite.py tests/agentluochat
+python -m compileall -q src/agentluo_lite tools scripts tests/agentluochat
 ```
 
 原生窗口冒烟：把 `resources/` 复制到全新的临时安装根，不复制 `data/`。替换下面的路径占位符，确保报告目录已存在。需要时按上文仅为本次启动指定 Qt 插件路径。`--smoke` 会跳过单实例互斥，不要指向日常使用的安装目录。
@@ -134,6 +134,10 @@ python -m compileall -q src/agentluo_lite tools scripts/launch_agentluochat_lite
 ```powershell
 python -m agentluo_lite --root "<临时安装根>" --smoke --smoke-out "<报告.json>" --smoke-delay 2200
 ```
+
+请读取报告的 `ok` 和 `smoke_failures`。整窗截图要求窗口可见、已在屏幕上显示且舞台背景正常。隐藏窗口会报告 `window_not_exposed`，即使帧缓冲中有图像也不能据此验收整窗。托盘可用性另见 `tray_available`。
+
+运行 `python -m agentluo_lite --check-runtime ".\runtime-check.json"` 可离线检查 SQLite 快照、Qt 解码和 Chroma 持久化查询。发布包用 `AgentluoChat-Lite.exe` 加相同参数。自检只用临时文件和静音样本，不打开当前档案，不向扬声器播放，不请求模型。桌面索引固定使用本地数据库，不会因系统中配置了 Chroma 服务地址而改用远程索引。报告路径须尚不存在，返回码 0 表示全部通过，1 表示有检查失败，2 表示报告无法写出。
 
 如需单独制作歌曲包，指定独立的输出目录；这不是运行测试的前置步骤。可选参数为 `--song <目录名>`（可重复）、`--max-songs N`。
 
@@ -146,15 +150,34 @@ python tools/build_song_pack.py --knowledge-db "<knowledge_db.db>" --songs-dir "
 
 ## 发布构建
 
-在已安装项目依赖和 PyInstaller 的 Windows 环境中，从仓库根目录运行 [构建脚本](scripts/build_agentluochat_windows.ps1)。
+### Windows 独立运行包
+
+在 Windows x64 的 Git 工作区根目录使用独立环境。[构建依赖清单](requirements/windows-py313.txt) 固定候选包的直接及传递依赖。以下使用 uv，构建环境无需安装测试工具。
 
 ```powershell
-.\scripts\build_agentluochat_windows.ps1
+uv venv --python 3.13.18 .venv
+uv pip install --python .venv\Scripts\python.exe --only-binary :all: -r requirements/windows-py313.txt
+uv pip check --python .venv\Scripts\python.exe
+.\.venv\Scripts\python.exe scripts\package_windows.py
 ```
 
-程序入口为 `agentluo_lite.__main__:main`。构建产物位于 `dist/AgentluoChat-Lite/`，随包资源位于 `_internal/resources/`。请勿把本机 `data/` 目录打包进分发物。
+[候选包脚本](scripts/package_windows.py) 在临时目录内按 Git 清单复制工作区资源，调用 [单目录构建脚本](scripts/build_agentluochat_windows.ps1)。验证可执行文件的运行依赖、资源内容和 ZIP 完整性后，在 `dist/` 写入 `AgentluoChat-Lite-Windows-x64.zip` 和同名 `.sha256`。也可用 `--output` 指定其他输出目录。请整体解压至可写的新目录，保留 `_internal/`，运行 `AgentluoChat-Lite.exe`。首次启动会在程序旁创建 `data/`。
+
+仅调试构建时，可运行 `.\scripts\build_agentluochat_windows.ps1 -Python .\.venv\Scripts\python.exe`。若 `dist/AgentluoChat-Lite/` 已有运行数据，脚本会在打包前停止。请保留旧目录并另选干净位置构建。
 
 使用 PyOpenGL 4 时由其 PyInstaller 钩子收集动态模块和声明资源。检查日志中是否有 `OpenGL.raw` 隐式导入错误，并用独立测试安装根核对发布包的原生 Live2D、背景和托盘。
+
+### Android 本地测试签名包
+
+准备 JDK 17、Node.js、Python 3.13、Android SDK 平台 36、Build Tools 35.0.0 和 36.0.0、NDK 27.1.12297006、CMake 3.22.1。部分子项目仍使用 Build Tools 35.0.0，签名和对齐检查使用 36.0.0。设置 `JAVA_HOME`、`ANDROID_HOME` 后在 Windows 上运行下列命令。
+
+```powershell
+pwsh -NoProfile -File scripts/build_android_lite.ps1 -Python (uv python find 3.13) -TestSigning
+```
+
+建议从较短的工作路径构建。如果 CMake 或 Ninja 提示 `Filename longer than 260 characters`，请在盘符根目录附近使用一份新的短路径工作副本，重新安装依赖并生成 Android 工程。
+
+产物位于 `dist/android-test/`。测试签名材料单独存放在当前用户临时目录下的 `agentluo-lite-test-signing/`。保留该目录才能继续用同一测试签名升级。**测试包与正式包同包名，签名不同的版本不能共存或覆盖安装。** 请使用独立测试设备或测试环境，避免卸载日常版本造成数据丢失。省略 `-TestSigning` 会使用正式签名流程。详见 [Android 构建规格](docs/开发进程文档/SPEC/AgentluoChat-Lite-Android/SPEC.md)。
 
 ## 目录结构
 
