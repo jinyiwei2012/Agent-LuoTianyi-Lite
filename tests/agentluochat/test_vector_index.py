@@ -4,12 +4,65 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+import httpx
 import numpy as np
 import pytest
 
 from agentluo_lite.infrastructure.models.client import ModelError
 from agentluo_lite.infrastructure.storage.vector_index import ChromaVectorIndex, SQLiteVectorIndex
 from tests.agentluochat.conftest import configure_one_key, make_core
+
+
+def test_desktop_index_stays_local_with_chroma_server_environment(tmp_path, monkeypatch):
+    # 机器上其他项目配置的 Chroma 服务不能接管本机档案或离线运行检查。
+    requests = []
+
+    def no_http(client, request, **kwargs):
+        requests.append(request.method)
+        raise AssertionError("尝试访问外部 Chroma 服务")
+
+    monkeypatch.setattr(httpx.Client, "send", no_http)
+    monkeypatch.setenv("CHROMA_API_IMPL", "chromadb.api.fastapi.FastAPI")
+    monkeypatch.setenv("CHROMA_SERVER_HOST", "127.0.0.1")
+    monkeypatch.setenv("CHROMA_SERVER_HTTP_PORT", "65533")
+    with closing(ChromaVectorIndex(tmp_path)) as index:
+        name = index.reset("memory_local")
+        index.upsert(name, ["a"], [[1.0, 0.0]])
+    with closing(ChromaVectorIndex(tmp_path)) as reopened:
+        assert reopened.query(name, [1.0, 0.0], 1) == ["a"]
+    assert not requests
+
+
+@pytest.mark.parametrize("failure", ["once", "persistent", "other"])
+def test_chroma_reader_recovery_reopens_existing_collection_at_most_once(tmp_path, monkeypatch, failure):
+    from chromadb.api.models.Collection import Collection
+    from chromadb.errors import InternalError
+
+    with closing(ChromaVectorIndex(tmp_path)) as index:
+        name = index.reset("memory_published")
+        index.upsert(name, ["published"], [[1.0, 0.0]])
+        query = Collection.query
+        clients = []
+
+        def unavailable(collection, *args, **kwargs):
+            clients.append(index._client)
+            if failure == "other":
+                raise InternalError("another failure")
+            if failure == "persistent" or len(clients) == 1:
+                raise InternalError("Error creating hnsw segment reader: Nothing found on disk")
+            return query(collection, *args, **kwargs)
+
+        monkeypatch.setattr(Collection, "query", unavailable)
+        if failure == "once":
+            assert index.query(name, [1.0, 0.0], 1) == ["published"]
+        else:
+            with pytest.raises(InternalError):
+                index.query(name, [1.0, 0.0], 1)
+        if failure == "other":
+            assert len(clients) == 1
+        else:
+            assert len(clients) == 2 and clients[0] is not clients[1]
+        assert index.count(name) == 1
 
 
 def test_exact_cosine_global_top_across_blocks_and_restart(tmp_path):
