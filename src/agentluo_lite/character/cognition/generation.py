@@ -25,6 +25,17 @@ from agentluo_lite.infrastructure.timeutil import beijing_now
 
 log = logging.getLogger(__name__)
 
+# 仅按公历固定日期提供话题，不推算农历或调休安排。
+_FIXED_HOLIDAYS = {
+    (1, 1): "元旦",
+    (3, 8): "妇女节",
+    (5, 1): "劳动节",
+    (5, 4): "青年节",
+    (6, 1): "儿童节",
+    (9, 10): "教师节",
+    (10, 1): "国庆节",
+}
+
 
 @dataclass
 class ReplyGenerator:
@@ -110,6 +121,9 @@ class ReplyGenerator:
         extra_knowledge = "\n".join(part for part in (memory_text, knowledge) if part)
         conversation_history = self.maintenance.render_history()
         template = self.prompts.reply_template("reply_agentluo")
+        now = beijing_now()
+        if proactive and (holiday := _FIXED_HOLIDAYS.get((now.month, now.day))):
+            reply_topic += f"\n今天是{holiday}。如果和刚才的话题有关，可以自然提起。不要据此推断用户身份、假期或庆祝安排。"
         messages = template.render(
             character_persona=self.prompts.character_persona,
             speaking_style=self.prompts.speaking_style,
@@ -119,7 +133,7 @@ class ReplyGenerator:
             extra_knowledge=extra_knowledge or "无",
             singing_context=singing_context,
             singing_required=singing_required,
-            current_time=beijing_now().strftime("%Y-%m-%d %H:%M"),
+            current_time=now.strftime("%Y-%m-%d %H:%M"),
             conversation_history=conversation_history,
             proactive=proactive,
             reply_topic=reply_topic,
