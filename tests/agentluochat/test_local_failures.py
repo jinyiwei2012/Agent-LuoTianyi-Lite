@@ -90,7 +90,7 @@ async def test_cache_freed_excludes_failed_files(paths, backend, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows 打包脚本")
-@pytest.mark.parametrize("case", ["failure", "missing", "stale", "success"])
+@pytest.mark.parametrize("case", ["failure", "missing", "stale", "installed", "success"])
 def test_windows_build_reports_only_new_executable(tmp_path, case):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
@@ -100,11 +100,15 @@ def test_windows_build_reports_only_new_executable(tmp_path, case):
     exe.parent.mkdir(parents=True)
     if case == "stale":
         exe.write_bytes(b"previous")
+    if case == "installed":
+        (exe.parent / "data").mkdir()
+        (exe.parent / "data/current").write_bytes(b"preserve")
     # 用安装根内的替身模拟 PyInstaller，禁止接触真实构建目录。
     (tmp_path / "PyInstaller.py").write_text({
         "failure": "raise SystemExit(9)",
         "missing": "pass",
         "stale": "pass",
+        "installed": "from pathlib import Path\nPath('called').touch()",
         # 全量枚举 PyOpenGL 会把运行时生成的模块错当成缺失的文件。
         "success": (
             "import sys\nfrom pathlib import Path\n"
@@ -122,3 +126,6 @@ def test_windows_build_reports_only_new_executable(tmp_path, case):
     assert (b"Output: " in result.stdout) == (case == "success")
     if case == "failure":
         assert result.returncode == 9
+    if case == "installed":
+        assert not (tmp_path / "called").exists()
+        assert (exe.parent / "data/current").read_bytes() == b"preserve"
