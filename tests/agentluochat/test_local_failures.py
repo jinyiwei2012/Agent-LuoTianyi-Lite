@@ -105,7 +105,13 @@ def test_windows_build_reports_only_new_executable(tmp_path, case):
         "failure": "raise SystemExit(9)",
         "missing": "pass",
         "stale": "pass",
-        "success": f"from pathlib import Path\nPath({str(exe)!r}).write_bytes(b'build')",
+        # 全量枚举 PyOpenGL 会把运行时生成的模块错当成缺失的文件。
+        "success": (
+            "import sys\nfrom pathlib import Path\n"
+            "if '--collect-all OpenGL' in ' '.join(sys.argv).replace('=', ' '):\n"
+            "    raise SystemExit('Hidden import OpenGL.raw not found')\n"
+            f"Path({str(exe)!r}).write_bytes(b'build')"
+        ),
     }[case], encoding="utf-8")
     env = {**os.environ, "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]}
     result = subprocess.run(

@@ -10,8 +10,9 @@ if (-not (Test-Path "resources/song_pack/catalog.json")) {
 $env:PYTHONPATH = (Join-Path $root "src")
 $exe = Join-Path $root "dist\AgentluoChat-Lite\AgentluoChat-Lite.exe"
 $previous = if (Test-Path -LiteralPath $exe -PathType Leaf) { (Get-Item -LiteralPath $exe).LastWriteTimeUtc }
+# PyOpenGL's hook handles its dynamic raw modules and bundled declarations.
 python -m PyInstaller --noconfirm --clean --windowed --name AgentluoChat-Lite `
-    --collect-all live2d --collect-all chromadb --collect-all OpenGL `
+    --collect-all live2d --collect-all chromadb `
     --add-data "resources;resources" `
     --hidden-import "agentluo_lite.__main__" `
     scripts/launch_agentluochat_lite.py
