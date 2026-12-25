@@ -1,4 +1,5 @@
-# 仅构建阶段 0 的技术验证包。使用 Expo 生成的开发签名，不能作为正式发布包。
+﻿# 仅构建阶段 0 的技术验证包。使用 Expo 生成的开发签名，不能作为正式发布包。
+[CmdletBinding()]
 param(
     [ValidateSet("arm64-v8a", "x86_64", "arm64-v8a,x86_64")]
     [string]$Architectures = "arm64-v8a",
@@ -19,10 +20,10 @@ try {
     $env:NODE_ENV = "production"
     $env:LITE_BUILD_PYTHON = $Python
     if (!(Test-Path "node_modules/.bin/expo.cmd")) {
-        npm ci --include=dev --no-audit --no-fund
+        npm.cmd ci --include=dev --no-audit --no-fund
         if ($LASTEXITCODE) { throw "安装手机端依赖失败" }
     }
-    npm run generate
+    npm.cmd run generate
     if ($LASTEXITCODE) { throw "生成 Android 工程失败" }
     Set-Location android
     ./gradlew.bat :app:assembleRelease "-PreactNativeArchitectures=$Architectures" --max-workers=5 --console=plain
