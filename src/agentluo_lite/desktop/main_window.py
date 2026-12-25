@@ -369,6 +369,10 @@ class MainWindow(QMainWindow):
     def applied_profile_version(self) -> str:
         return self._boot_profile_version
 
+    def profile_current(self, epoch: int) -> bool:
+        """文件选择和确认对话框有自己的事件循环，返回时可能已经换档或重载。"""
+        return not self._quitting and self._profile_ready and self._profile_epoch == epoch
+
     def _invalidate_profile_dialogs(self) -> None:
         if self.settings_dialog is not None:
             self.settings_dialog.invalidate_callbacks()
@@ -864,17 +868,23 @@ class MainWindow(QMainWindow):
         if not bool(((self.models.get("purposes") or {}).get("image") or {}).get("ready")):
             QMessageBox.information(self, "图片理解未就绪", "请先在设置中配置图片理解模型。未配置时可以继续查看旧图，但不能发送新图片。")
             return
+        epoch = self.profile_epoch
+        version = self.applied_profile_version or None
         self.call("input_state", ("picker_open",), {}, lambda _p: None)
         path, _ = QFileDialog.getOpenFileName(self, "选择要发送的图片", "", "图片 (*.png *.jpg *.jpeg *.webp *.bmp *.gif)")
+        if not self.profile_current(epoch):
+            return
         if not path:
-            self.call("input_state", ("picker_cancel",), {}, lambda _p: None)
+            self.call("input_state", ("picker_cancel",), {}, lambda _p: None, expected_profile_version=version)
             return
 
         def done(payload: dict[str, Any]) -> None:
+            if not self.profile_current(epoch):
+                return
             if not payload or not payload.get("ok"):
                 QMessageBox.warning(self, "发送图片失败", str((payload or {}).get("error") or "未知错误"))
 
-        self.call("send_image", (path,), {}, done)
+        self.call("send_image", (path,), {}, done, expected_profile_version=version)
 
     def stop_playback(self) -> None:
         if not self._profile_ready:

@@ -17,12 +17,13 @@ try:
 except Exception:  # pragma: no cover - PySide6 is a project dependency
     pass
 
-from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 
 import tests.agentluochat.test_desktop_ui as dui  # noqa: E402
 from agentluo_lite.desktop import main_window as main_window_module  # noqa: E402
 from agentluo_lite.desktop import settings_dialog as settings_module  # noqa: E402
 from agentluo_lite.desktop import widgets as widgets_module  # noqa: E402
+from agentluo_lite.desktop.archive_flow import ArchiveFlow  # noqa: E402
 from agentluo_lite.desktop.main_window import MainWindow  # noqa: E402
 from agentluo_lite.desktop.settings_dialog import SettingsDialog  # noqa: E402
 
@@ -168,6 +169,88 @@ def test_bootstrap_failure_disables_actions_and_retry_recovers_new_profile(windo
     send = engine.take("send_text")
     assert send["args"] == ("恢复后发送",)
     assert send["expected_profile_version"] == "C"
+
+
+def _switch_to_b(engine: dui.FakeEngine) -> None:
+    engine.event_received.emit({"type": "profile.changed", "version": "B"})
+    engine.respond(engine.take("bootstrap"), value=dui.make_boot([], profile_version="B"))
+
+
+@pytest.mark.parametrize("entry", ["image", "cancel_image", "backup", "lite", "upstream"])
+def test_file_dialog_result_cannot_cross_profiles(window_factory, monkeypatch, entry) -> None:
+    boot = dui.make_boot([], profile_version="A")
+    boot["profile"]["import_available"] = True
+    window, engine = window_factory(boot)
+
+    def choose(*args, **kwargs):
+        _switch_to_b(engine)
+        if entry == "image":
+            return "A.png", ""
+        if entry == "cancel_image":
+            return "", ""
+        if entry == "backup":
+            return "A.zip", ""
+        return "A.zip"
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", choose)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", choose)
+    monkeypatch.setattr(ArchiveFlow, "_choose_archive", choose)
+    {
+        "image": window.choose_image, "cancel_image": window.choose_image,
+        "backup": window.create_backup_flow, "lite": window.restore_lite_flow,
+        "upstream": window.import_upstream_flow,
+    }[entry]()
+    assert window.applied_profile_version == "B"
+    calls = [(c["method"], c["args"], c["expected_profile_version"]) for c in engine.calls
+             if c["method"] in {"send_image", "input_state", "backup", "preview_archive"}]
+    assert calls == ([("input_state", ("picker_open",), "A")] if "image" in entry else [])
+
+
+@pytest.mark.parametrize("entry", ["image", "backup", "preview", "confirm", "commit_error", "commit_ok"])
+def test_late_file_results_are_ignored_except_successful_restore(window_factory, monkeypatch, entry) -> None:
+    window, engine = window_factory(dui.make_boot([], profile_version="A"))
+    notices = []
+
+    def notice(parent, title, *args):
+        notices.append(title)
+        if entry == "confirm":
+            _switch_to_b(engine)
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "warning", notice)
+    monkeypatch.setattr(QMessageBox, "information", notice)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: ("A.png", ""))
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: ("A", ""))
+    monkeypatch.setattr(ArchiveFlow, "_choose_archive", lambda *_: "A.zip")
+    preview = {"kind": "lite", "preview_id": "preview-A"}
+    if entry == "image":
+        window.choose_image()
+        pending = engine.take("send_image")
+        assert pending["args"] == ("A.png",)
+    elif entry == "backup":
+        window.create_backup_flow()
+        pending = engine.take("backup")
+        assert pending["args"] == ("A.zip",)
+    else:
+        window.restore_lite_flow()
+        pending = engine.take("preview_archive")
+        if entry != "preview":
+            engine.respond(pending, value=preview)
+            assert notices == ["确认整档恢复"]
+            if entry == "confirm":
+                assert not engine.pending("commit_archive")
+                return
+            pending = engine.take("commit_archive")
+            notices.clear()
+    assert pending["expected_profile_version"] == "A"
+    _switch_to_b(engine)
+    window.set_status("B 就绪")
+    engine.respond(pending, ok=entry in {"backup", "preview", "commit_ok"},
+                   value=preview if entry == "preview" else {"profile_version": "B"}, error="旧操作失败")
+    assert notices == (["恢复完成"] if entry == "commit_ok" else [])
+    if entry != "commit_ok":
+        assert window.status_label.text() == "B 就绪"
+        assert not engine.pending("commit_archive")
 
 
 @pytest.mark.parametrize("method", ["set_tts_consent", "verify_model", "clear_model_key", "clear_cache", "save_one_key"])

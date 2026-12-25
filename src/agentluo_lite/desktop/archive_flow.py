@@ -25,6 +25,8 @@ class ArchiveFlow:
 
     def __init__(self, window: MainWindow) -> None:
         self.window = window
+        self._epoch = window.profile_epoch
+        self._version = window.applied_profile_version or None
 
     @staticmethod
     def _preview_text(preview: dict[str, Any]) -> str:
@@ -54,16 +56,20 @@ class ArchiveFlow:
         return "\n".join(lines)
 
     def _do_preview(self, kind: str, path: str, on_previewed: Callable[[dict[str, Any]], None]) -> None:
+        if not self.window.profile_current(self._epoch):
+            return
         self.window.set_status("正在只读校验归档并生成预览…（不会调用模型）")
 
         def got(payload: dict[str, Any]) -> None:
+            if not self.window.profile_current(self._epoch):
+                return
             if not payload or not payload.get("ok"):
                 self.window.set_status("归档预览失败：" + str((payload or {}).get("error") or ""))
                 QMessageBox.warning(self.window, "归档预览失败", str((payload or {}).get("error") or "无法读取该归档"))
                 return
             on_previewed(payload.get("value") or {})
 
-        self.window.call("preview_archive", (kind, path), {}, got)
+        self.window.call("preview_archive", (kind, path), {}, got, expected_profile_version=self._version)
 
     def _choose_archive(self, title: str, *, allow_dir: bool = False) -> str:
         dialog = ArchiveChooseDialog(self.window, title, allow_dir=allow_dir)
@@ -91,7 +97,10 @@ class ArchiveFlow:
             "旧通话只保留只读记录；不调用模型，不消耗密钥额度。\n"
             "导入成功后原项目导入入口将关闭。确认导入吗？"
         )
-        if QMessageBox.question(self.window, "确认导入原项目归档", text) != QMessageBox.StandardButton.Yes:
+        answer = QMessageBox.question(self.window, "确认导入原项目归档", text)
+        if not self.window.profile_current(self._epoch):
+            return
+        if answer != QMessageBox.StandardButton.Yes:
             self.window.set_status("已取消导入。")
             return
         preview_id = str(preview.get("preview_id") or "")
@@ -100,14 +109,12 @@ class ArchiveFlow:
         def done(payload: dict[str, Any]) -> None:
             if payload and payload.get("ok"):
                 value = payload.get("value") or {}
-                QMessageBox.information(self.window, "导入完成", f"已导入到新档案：{value.get('profile_version', '')}。\n可在历史消息与动态中查看旧记录。")
-                self.window.set_status("原项目归档已导入；导入入口已关闭。")
-                self.window._reload_all()
-            else:
+                self._completed(value, "导入完成", f"已导入到新档案：{value.get('profile_version', '')}。\n可在历史消息与动态中查看旧记录。")
+            elif self.window.profile_current(self._epoch):
                 self.window.set_status("导入失败：" + str((payload or {}).get("error") or ""))
                 QMessageBox.warning(self.window, "导入失败", str((payload or {}).get("error") or "归档未导入，当前档案未改变"))
 
-        self.window.call("commit_archive", (preview_id,), {}, done)
+        self.window.call("commit_archive", (preview_id,), {}, done, expected_profile_version=self._version)
 
     def restore_lite_flow(self) -> None:
         if self.window._quitting or not self.window._ready:
@@ -127,7 +134,13 @@ class ArchiveFlow:
             "按需重新授权朗读、主动发言和长期回忆，确认后重建索引。不会恢复朗读缓存。\n"
             "恢复失败会保留当前档案。确认整档替换吗？"
         )
-        if QMessageBox.warning(self.window, "确认整档恢复", text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+        answer = QMessageBox.warning(
+            self.window, "确认整档恢复", text,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if not self.window.profile_current(self._epoch):
+            return
+        if answer != QMessageBox.StandardButton.Yes:
             self.window.set_status("已取消恢复。")
             return
         preview_id = str(preview.get("preview_id") or "")
@@ -136,14 +149,28 @@ class ArchiveFlow:
         def done(payload: dict[str, Any]) -> None:
             if payload and payload.get("ok"):
                 value = payload.get("value") or {}
-                QMessageBox.information(self.window, "恢复完成", f"已从备份恢复到新档案：{value.get('profile_version', '')}。\n长期回忆索引需要在设置中确认后重新建立。")
-                self.window.set_status("已恢复。请重新配置模型，并按需授权和重建索引。")
-                self.window._reload_all()
-            else:
+                self._completed(
+                    value, "恢复完成",
+                    f"已从备份恢复到新档案：{value.get('profile_version', '')}。\n请重新配置模型，按需授权并重建长期回忆索引。",
+                )
+            elif self.window.profile_current(self._epoch):
                 self.window.set_status("恢复失败：" + str((payload or {}).get("error") or ""))
                 QMessageBox.warning(self.window, "恢复失败", str((payload or {}).get("error") or "恢复未完成，当前档案未改变"))
 
-        self.window.call("commit_archive", (preview_id,), {"mode": "replace", "confirm_replace": True}, done)
+        self.window.call(
+            "commit_archive", (preview_id,), {"mode": "replace", "confirm_replace": True}, done,
+            expected_profile_version=self._version,
+        )
+
+    def _completed(self, value: dict[str, Any], title: str, message: str) -> None:
+        # 成功回执属于原档案，但它引发的 profile.changed 可能已经先到。
+        if self.window._quitting:
+            return
+        if self.window.profile_current(self._epoch):
+            self.window.reload_profile()
+        elif self.window.profile_ready and self.window.applied_profile_version != value.get("profile_version"):
+            return
+        QMessageBox.information(self.window, title, message)
 
     def create_backup_flow(self) -> None:
         if self.window._quitting or not self.window._ready:
@@ -153,13 +180,15 @@ class ArchiveFlow:
             return
         default_name = "agentluo-lite-backup.zip"
         path, _ = QFileDialog.getSaveFileName(self.window, "保存 Lite 整档备份", default_name, "Lite 备份 (*.zip)")
-        if not path:
+        if not path or not self.window.profile_current(self._epoch):
             return
         if not path.lower().endswith(".zip"):
             path += ".zip"
         self.window.set_status("正在创建整档备份（短暂暂停新交互，快照后即恢复）…")
 
         def done(payload: dict[str, Any]) -> None:
+            if not self.window.profile_current(self._epoch):
+                return
             if payload and payload.get("ok"):
                 saved = str((payload.get("value") or {}).get("path") or path)
                 self.window.set_status(f"整档备份已创建：{saved}")
@@ -168,4 +197,4 @@ class ArchiveFlow:
                 self.window.set_status("创建备份失败：" + str((payload or {}).get("error") or ""))
                 QMessageBox.warning(self.window, "创建备份失败", str((payload or {}).get("error") or ""))
 
-        self.window.call("backup", (path,), {}, done)
+        self.window.call("backup", (path,), {}, done, expected_profile_version=self._version)
