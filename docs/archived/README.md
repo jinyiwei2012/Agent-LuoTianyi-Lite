@@ -8,6 +8,8 @@
 
 [第二阶段候选包核验](verification/lite-candidates-phase2.md)记录 Windows 和 Android 测试包的构建来源、文件校验值、回归结果和待验收范围。
 
+[第三阶段宿主机验收](verification/lite-host-phase3.md)记录桌面原生整窗、静音播放、跨端恢复、合成索引和构建路径复查。Android 真机和在线服务仍待验收。
+
 ## 六模块重构
 
 [重构规格](REFACTOR.md)记录模块职责、依赖关系、六个实施阶段和验收场景。对应的第 17 至 22 号拉取请求已合入 `feat/agentluochat-lite`，最终合并提交为 `d5e8e8d`。
