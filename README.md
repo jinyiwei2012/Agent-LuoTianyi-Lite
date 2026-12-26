@@ -88,7 +88,7 @@ Select-String -Path .\data\logs\app.log -Pattern 'tts.timing' | Select-Object -L
 | `download` 或 `inline_decode` | 下载结果文件（含地址校验）或解码直接返回的音频。分块下载完整文件无法提前到合成过程中播放 |
 | `cache_write` 或 `cache_hit` | 写入缓存或直接复用已有文件。命中时跳过合成 |
 | `dispatch`、`first_buffer`、`first_signal` | 发出播放指令、Qt 首个非空音频缓冲（Flash 为写入输出设备的首块采样）、首个超过口型底噪阈值的缓冲。全静音或被提前打断时可能没有 `first_signal` |
-| `playback` | 后台从发出播放指令到获得播放终态的时间 |
+| `playback` | 后台从发出播放指令到获得播放终态的时间。Flash 在网络停顿时短暂闭嘴，收到结束标记且设备排空后才放行下一段。排查卡在第一段时，检查同一编号是否有 `stream_complete` 和 `playback` |
 
 Flash 等首块音频到达才显示文字与表情。聊天中用 `first_signal` 的 `elapsed_ms` 估算从开始处理这段回复到检测到声音的毫秒数，不含此前等待输入和生成台词的时间。`from_dispatch_ms` 只计算播放指令之后的部分。解码信号不等于扬声器实际出声或识别到第一个字。新计时记录不包含台词、音频、密钥或下载地址。
 
