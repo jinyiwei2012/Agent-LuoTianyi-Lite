@@ -179,6 +179,8 @@ pwsh -NoProfile -File scripts/build_android_lite.ps1 -Python (uv python find 3.1
 
 产物位于 `dist/android-test/`。测试签名材料单独存放在当前用户临时目录下的 `agentluo-lite-test-signing/`。保留该目录才能继续用同一测试签名升级。**测试包与正式包同包名，签名不同的版本不能共存或覆盖安装。** 请使用独立测试设备或测试环境，避免卸载日常版本造成数据丢失。省略 `-TestSigning` 会使用正式签名流程。详见 [Android 构建规格](docs/开发进程文档/SPEC/AgentluoChat-Lite-Android/SPEC.md)。
 
+主应用构建会将 Gradle 缓存和手机工程的绝对路径映射为相对路径。若校验提示原生库含 Windows 用户目录，请在不含个人信息的短路径下使用独立工程和 `GRADLE_USER_HOME` 重新构建，复核报错的库。避免公开含本机账户目录的安装包或完整构建日志。
+
 ## 目录结构
 
 | 源码目录 | 职责 |

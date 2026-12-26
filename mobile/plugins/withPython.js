@@ -28,6 +28,20 @@ module.exports = config => {
     fs.rmSync(cache, {force:true});
 
     const file = result.modResults;
+    // React Native 头文件中的 __FILE__ 会把构建机的绝对路径写入发布版原生库。
+    // 在 Gradle 执行时取路径，预生成的工程可换目录复用。
+    const pathMap = `        externalNativeBuild {
+            cmake {
+                [gradle.gradleUserHomeDir, rootDir.parentFile].each { dir ->
+                    def prefix = dir.absolutePath.replace(File.separator, '/')
+                    cppFlags '"-ffile-prefix-map=' + prefix + '=."'
+                }
+            }
+        }`;
+    if (!file.contents.includes(pathMap)) {
+      if (!/^\s*defaultConfig\s*\{/m.test(file.contents)) throw Error('无法识别 Android 默认配置');
+      file.contents = file.contents.replace(/^\s*defaultConfig\s*\{/m, match => match+'\n'+pathMap);
+    }
     // Metro 会收集条件 require 的两端。直接选择原生构建入口，让验证页不进入正式 JS 包。
     const probeEntry = '    if (System.getenv("LITE_VARIANT") == "probe") entryFile = file("../../index.probe.js")';
     if (!file.contents.includes(probeEntry)) {

@@ -1,9 +1,12 @@
 """检查 Android 和 Chaquopy 两层原生库，以及主应用的离线资源与入口。"""
 import argparse
 import io
+import re
 import struct
 import zipfile
 from pathlib import Path
+
+_WINDOWS_USER_PATH = re.compile(rb"[a-z]:[\\/]users[\\/][^\\/\x00]+[\\/]", re.IGNORECASE)
 
 
 def native_libraries(archive, prefix=""):
@@ -63,6 +66,8 @@ def check_apk(apk, *, main=False):
         for name, data in native_libraries(archive):
             if data[:6] != b"\x7fELF\x02\x01":
                 raise ValueError(f"非预期的原生库格式 {name}")
+            if main and _WINDOWS_USER_PATH.search(data):
+                raise ValueError(f"原生库含 Windows 用户目录，请核对编译路径映射：{name}")
             machine = struct.unpack_from("<H", data, 18)[0]
             counts[machine] += 1
             offset = struct.unpack_from("<Q", data, 32)[0]

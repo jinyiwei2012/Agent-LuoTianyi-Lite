@@ -36,7 +36,10 @@ def test_alignment_alone_is_enough_only_for_probe(tmp_path):
         check_apk(apk, main=True)
 
 
-@pytest.mark.parametrize("case", ["ok", "no_bundle", "no_model", "no_host", "probe", "desktop", "key", "db", "x86"])
+@pytest.mark.parametrize("case", [
+    "ok", "no_bundle", "no_model", "no_host", "probe", "desktop", "key", "db", "x86",
+    "gradle_path", "nested_path",
+])
 def test_offline_main_apk(tmp_path, case):
     files = {f"assets/public/live2d/{name}": b"sample" for name in (
         "live2d.html", "js/pixi.min.js", "js/cubism4.min.js", "js/live2dcubismcore.min.js",
@@ -67,11 +70,19 @@ def test_offline_main_apk(tmp_path, case):
         app["data/chat.sqlite"] = b"private"
     elif case == "x86":
         files["assets/chaquopy/requirements-x86_64.imy"] = _archive({"lib.so": _sample_library(62)})
+    elif case == "gradle_path":
+        files["lib/arm64-v8a/libexample.so"] += b"\0C:/Users/build-account/.gradle/cache/propsConversions.h\0"
+    elif case == "nested_path":
+        app["lib.so"] = _sample_library() + b"d:\\USERS\\build-account\\source\\example.cpp\0"
     files["assets/chaquopy/app.imy"] = _archive(app)
     apk = tmp_path / "main.apk"
     apk.write_bytes(_archive(files))
     if case == "ok":
         check_apk(apk, main=True)
+    elif case in ("gradle_path", "nested_path"):
+        with pytest.raises(ValueError, match="用户目录") as error:
+            check_apk(apk, main=True)
+        assert "build-account" not in str(error.value)
     else:
         with pytest.raises(ValueError):
             check_apk(apk, main=True)

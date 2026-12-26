@@ -10,6 +10,9 @@ const template = `react {
     entryFile = file("index.js")
 }
 android {
+    defaultConfig {
+        minSdkVersion 24
+    }
     signingConfigs {
         debug {}
     }
@@ -35,6 +38,9 @@ test('旧工程在主应用和技术验证包之间切换后仍按各自证书�
   const previous = template.replace('debug {}', 'liteRelease { keyAlias "agentluo-lite" }\n        debug {}');
   const upgraded = await generate(appId, previous);
   assert.equal(upgraded, clean);
+  assert.match(clean, /gradle\.gradleUserHomeDir/);
+  assert.match(clean, /cppFlags .*?-ffile-prefix-map/);
+  assert.equal((clean.match(/-ffile-prefix-map/g) || []).length, 1);
   assert.match(upgraded, /keyAlias .*LITE_TEST_SIGNING.*"agentluo-lite-test" : "agentluo-lite"/);
   assert.match(upgraded, /signingConfig signingConfigs\.liteRelease/);
   const probe = await generate(appId + '.probe', upgraded);
