@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from agentluo_lite.infrastructure.lifecycle import CoreError
 from agentluo_lite.infrastructure.platform.paths import InstallPaths, PathError
 from agentluo_lite.infrastructure.storage.archive import ArchiveError
 from tests.agentluochat.conftest import make_core
@@ -190,6 +191,44 @@ async def test_restore_failure_preserves_writer_error_with_unreadable_pointer(pa
         await core.shutdown()
 
 
+@pytest.mark.parametrize("failure", [
+    b"{", b"[]", b'{"tts": null}', b'{"models":{"chat":1}}', b'{"preferences":1}', b"\xff", None,
+])
+async def test_old_desktop_restore_keeps_unreadable_settings_for_repair(paths, backend, monkeypatch, failure):
+    old = make_core(paths, backend)
+    try:
+        await _enable(old, "install", "old-ws")
+        old.chat_db.set_meta("restored_from_backup", "1")
+        settings = old.profile.settings_file
+        original = settings.read_bytes()
+    finally:
+        await old.shutdown()
+
+    read = Path.read_text
+
+    def denied(path, *args, **kwargs):
+        if path == settings:
+            raise PermissionError
+        return read(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if failure is None:
+            patch.setattr(Path, "read_text", denied)
+        else:
+            settings.write_bytes(failure)
+        with pytest.raises(CoreError, match="settings.json"):
+            make_core(paths, backend)
+        assert settings.read_bytes() == (original if failure is None else failure)
+    settings.write_bytes(original)
+    retried = make_core(paths, backend)
+    try:
+        _assert_isolated(retried)
+        assert (await retried.bootstrap())["profile"]["migrated_credentials"]
+        assert not backend.requests
+    finally:
+        await retried.shutdown()
+
+
 async def test_old_desktop_restore_migrates_once_and_failed_write_is_retryable(paths, backend, monkeypatch):
     old = make_core(paths, backend)
     try:
@@ -210,8 +249,9 @@ async def test_old_desktop_restore_migrates_once_and_failed_write_is_retryable(p
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", fail_settings)
-        with pytest.raises(PermissionError):
+        with pytest.raises(CoreError, match="settings.json") as error:
             make_core(paths, backend)
+        assert isinstance(error.value.__cause__, PermissionError)
     assert old.profile.settings_file.read_bytes() == before
     core = make_core(paths, backend)
     try:
