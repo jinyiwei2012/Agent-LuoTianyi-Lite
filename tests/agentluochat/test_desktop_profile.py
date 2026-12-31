@@ -540,6 +540,10 @@ def test_moments_marks_only_the_painted_unread_batch(window_factory, qt_app) -> 
     assert dialog.inbox.isVisible()
     for text in ("来自旧帖的新回复", "一篇旧帖", "旧帖的评论", "新的私密日记"):
         assert text in dialog.inbox.toPlainText()
+    # 不同字体下第二条正文可能只露出顶端，滚动到最后一行才保证两条都显示过。
+    bar = dialog.inbox.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    dui._pump(qt_app)
     assert len(engine.pending("mark_read")) == 1
     mark = engine.take("mark_read")
     assert mark["expected_profile_version"] == "A"
@@ -548,9 +552,51 @@ def test_moments_marks_only_the_painted_unread_batch(window_factory, qt_app) -> 
     engine.respond(mark, value={"unread": 0})
     dui._pump(qt_app)
     assert window.moments_btn.accessibleName() == "动态"
+    assert not dialog.unread_label.isVisible()
     assert dialog.inbox.isVisible()
     assert not engine.pending("mark_read")
     assert not any(call["kwargs"].get("include_inbox") for call in engine.pending("moments_list"))
+
+
+def test_moments_scroll_jump_and_post_paging_do_not_skip_unseen_replies(window_factory, qt_app) -> None:
+    window, engine = window_factory(dui.make_boot([], profile_version="A"))
+    engine.calls.clear()
+    window.open_moments()
+    dialog = window.moments_dialog
+    page = {
+        "posts": [{"id": str(i), "content": "旧帖", "created_at": "2026-12-21T10:00:00"} for i in range(10)],
+        "has_more": True,
+        "unread": 40,
+        "inbox": [
+            {"key": f"comment:{i}", "source_type": "comment", "content": f"回复 {i}\n第二行",
+             "post_content": "多行\r\n原帖"} for i in range(40)
+        ],
+    }
+    engine.respond(engine.take("moments_list"), value=page)
+    dui._pump(qt_app)
+    assert "40 条" in dialog.unread_label.text()
+    assert not engine.pending("mark_read")
+    bar = dialog.inbox.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    dui._pump(qt_app)
+    assert not engine.pending("mark_read")
+
+    # 翻的是普通动态页，不能使正在阅读的收件列表失效。
+    posts = dialog.post_list.verticalScrollBar()
+    posts.setValue(posts.maximum())
+    engine.respond(engine.take("moments_list"), value={"posts": [], "has_more": False})
+    for offset in range(bar.maximum(), -1, -1):
+        bar.setValue(offset)
+        qt_app.processEvents()
+    dui._pump(qt_app)
+    assert len(engine.pending("mark_read")) == 1
+    mark = engine.take("mark_read")
+    assert mark["kwargs"] == {"seen_ids": [entry["key"] for entry in page["inbox"]]}
+    # 确认时又收到新回应，旧批次与当前未读不再相符，更新两处计数并重新取列表。
+    engine.respond(mark, value={"unread": 41})
+    assert "41 条" in dialog.unread_label.text()
+    assert "41 条未读" in window.moments_btn.accessibleName()
+    assert engine.take("moments_list")["kwargs"] == {"include_inbox": True}
 
 
 def test_moments_publish_survives_query_reload_and_preserves_new_draft(window_factory, qt_app, monkeypatch) -> None:
