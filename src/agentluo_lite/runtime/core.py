@@ -142,6 +142,7 @@ class Core:
         return build_services(self, profile)
 
     def _install_services(self, services: ProfileServices) -> None:
+        same_profile = self._services is not None and self.profile.version == services.profile.version
         self._profile_generation += 1
         self._services = services
         self.profile = services.profile
@@ -157,9 +158,13 @@ class Core:
         self.singing = services.singing
         self.moments = services.moments
         self.chat = services.chat
-        events = self.events.scoped(self.profile.version) if self.admission is not None else self.events
+        events = self.chat.events
         self.settings = SettingsActions(self.config, events, self.chat.set_proactive_enabled)
-        self.cache = ProfileCache(self.paths.cache / self.profile.version, events)
+        if same_profile:
+            # 切换回滚只重建服务，手机页面仍持有本档案之前的清理代次。
+            self.cache.events = events
+        else:
+            self.cache = ProfileCache(self.paths.cache / self.profile.version, events)
         self.dynamic = services.dynamic
         self.diary = services.diary
         self._diary_start_pending = self.admission is not None
@@ -987,9 +992,15 @@ class Core:
     def cache_size(self) -> int:
         return self.cache.cache_size()
 
+    async def measure_cache(self) -> int:
+        return await run_settled(self.cache.cache_size)
+
     async def clear_cache(self) -> dict[str, Any]:
-        self._require_not_paused()
-        return await self.cache.clear_cache(writing=self.chat.has_unfinished_work())
+        permit = self._admit_operation()
+        try:
+            return await self._await_task_settled(self.cache.clear_cache(writing=self.chat.has_unfinished_work))
+        finally:
+            permit.release()
 
     def cached_tts_path(self, message_id: str) -> str:
         return self.chat.cached_tts_path(message_id)

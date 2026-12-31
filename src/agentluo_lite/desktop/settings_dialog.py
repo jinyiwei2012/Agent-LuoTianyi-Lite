@@ -85,6 +85,7 @@ class SettingsDialog(QDialog):
         self.host = host
         self._callback_epoch = 0
         self._memory_action_seq = 0
+        self._cache_request_seq = 0
         self._avatar_read: _AvatarRead | None = None
         self.memory_dialog: Any = None
         self.setWindowTitle("设置")
@@ -815,11 +816,18 @@ class SettingsDialog(QDialog):
     def refresh_cache(self) -> None:
         if not self._profile_ready():
             return
+        self._cache_request_seq += 1
+        request = self._cache_request_seq
 
         def done(payload):
-            if payload and payload.get("ok"):
-                size = int(payload.get("value") or 0)
-                self.cache_label.setText(f"当前朗读缓存占用：{size / 1024 / 1024:.2f} MB" if size >= 1024 * 1024 else f"当前朗读缓存占用：{size / 1024:.1f} KB")
+            if request != self._cache_request_seq:
+                return
+            if not payload or not payload.get("ok"):
+                self.cache_label.setText("无法统计朗读缓存，请稍后重试。")
+                return
+            size = int(payload.get("value") or 0)
+            label = f"{size / 1024 / 1024:.2f} MB" if size >= 1024 * 1024 else f"{size / 1024:.1f} KB"
+            self.cache_label.setText(f"当前朗读缓存占用：{label}")
 
         self._submit(self._profile_action(), "cache_size", (), {}, done)
 
@@ -832,11 +840,13 @@ class SettingsDialog(QDialog):
 
         def done(payload):
             self.refresh_cache()
-            if payload and payload.get("ok"):
-                freed = int((payload.get("value") or {}).get("freed") or 0)
-                failed = int((payload.get("value") or {}).get("failed") or 0)
-                notice = f"有 {failed} 个文件无法删除，请稍后重试。" if failed else ""
-                self._status(f"已清理朗读缓存 {freed / 1024 / 1024:.2f} MB。{notice}")
+            if not payload or not payload.get("ok"):
+                self._error("清理朗读缓存失败", payload)
+                return
+            freed = int((payload.get("value") or {}).get("freed") or 0)
+            failed = int((payload.get("value") or {}).get("failed") or 0)
+            notice = f"有 {failed} 个文件无法删除，请稍后重试。" if failed else ""
+            self._status(f"已清理朗读缓存 {freed / 1024 / 1024:.2f} MB。{notice}")
 
         self._submit(action, "clear_cache", (), {}, done)
 

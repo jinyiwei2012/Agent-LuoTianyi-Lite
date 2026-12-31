@@ -292,6 +292,29 @@ def test_settings_confirmation_is_bound_to_original_profile(
         assert engine.take(method)["expected_profile_version"] == "A"
 
 
+def test_clear_cache_shows_rejection_reason_and_refreshes_size(window_factory, qt_app, monkeypatch) -> None:
+    window, engine = window_factory(dui.make_boot([], profile_version="A"))
+    settings = _open_settings(window, qt_app)
+    engine.calls.clear()
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[1:]))
+    settings._clear_cache()
+    engine.respond(engine.take("clear_cache"), ok=False, error="正在备份，请稍后再试")
+    assert warnings == [("清理朗读缓存失败", "正在备份，请稍后再试")]
+    assert "正在备份" in window.status_label.text()
+    engine.respond(engine.take("cache_size"), value=2048)
+    assert "2.0 KB" in settings.cache_label.text()
+    # 工作线程并发统计时，清理前的迟到回执不能覆盖清理后已展示的占用量。
+    settings.refresh_cache()
+    stale = engine.take("cache_size")
+    engine.event_received.emit({"type": "cache.cleared", "freed": 2048})
+    dui._pump(qt_app)
+    engine.respond(engine.take("cache_size", -1), value=0)
+    engine.respond(stale, value=2048)
+    assert "0.0 KB" in settings.cache_label.text()
+
+
 @pytest.mark.parametrize("ok", [True, False])
 def test_late_settings_results_cannot_change_new_profile(window_factory, qt_app, monkeypatch, ok) -> None:
     window, engine = window_factory(dui.make_boot([], profile_version="A"))

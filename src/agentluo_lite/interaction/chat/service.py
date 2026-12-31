@@ -529,8 +529,11 @@ class ChatService:
             return ""
         for fmt in ("wav", "mp3", "pcm"):
             path = self.tts_cache_dir / f"{message_id}.{fmt}"
-            if path.is_file() and path.stat().st_size:
-                return str(path)
+            try:
+                if path.is_file() and path.stat().st_size:
+                    return str(path)
+            except FileNotFoundError:
+                continue  # 清理线程在两次查询之间删除了文件。
         return ""
 
     def message_view(self, row: dict[str, Any]) -> dict[str, Any]:
