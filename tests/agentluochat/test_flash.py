@@ -14,7 +14,7 @@ from agentluo_lite.runtime.core import CoreError
 from tests.agentluochat.conftest import AutoPlayback, make_core, wait_until
 
 
-@pytest.mark.parametrize("end", ["complete", "stop", "disconnect"])
+@pytest.mark.parametrize("end", ["complete", "stop", "disconnect", "cache_error"])
 async def test_flash_delivery(paths, backend, monkeypatch, end):
     core = make_core(paths, backend)
     monkeypatch.setattr(timing, "WAIT_AFTER_INPUT", 0.01)
@@ -80,11 +80,20 @@ async def test_flash_delivery(paths, backend, monkeypatch, end):
         assert not registrations
         await core.set_tts_consent(True)
         listener = AutoPlayback(core, status=lambda event: None)
+        if end == "cache_error":
+            mkdir = Path.mkdir
+
+            def deny_cache(path, *args, **kwargs):
+                if path == core.chat.tts_cache_dir:
+                    raise PermissionError()
+                return mkdir(path, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "mkdir", deny_cache)
         backend.chat_responses.append(["[欣喜]今天过得怎么样呀？"])
         await core.start()
         await core.send_text("你好")
         events = listener.events
-        await wait_until(lambda: any(e["type"] == "play_pcm" for e in events))
+        await wait_until(lambda: any(e["type"] == ("play_stop" if end == "cache_error" else "play_pcm") for e in events))
         url, payload = registrations[0]
         assert url == "https://ws-test.cn-beijing.maas.aliyuncs.com/api/v1/services/audio/tts/customization"
         assert base64.b64decode(payload["audio"].split(",")[1]) == (paths.resources / "tts/flash_lively.wav").read_bytes()
@@ -115,7 +124,8 @@ async def test_flash_delivery(paths, backend, monkeypatch, end):
             assert not core.cached_tts_path(mid)
             assert not list(Path(core.chat.tts_cache_dir).glob("*.tmp"))
         await wait_until(lambda: any(e["type"] == "round_finished" for e in events))
-        assert any(e["type"] == "tts.error" for e in events) == (end == "disconnect")
+        errors = [e["type"] for e in events if e["type"] in {"playback.error", "tts.error"}]
+        assert errors == {"disconnect": ["tts.error"], "cache_error": ["playback.error"]}.get(end, [])
         assert "今天过得怎么样" in (await core.bootstrap())["history"]["messages"][-1]["content"]
         if end == "complete":
             size = Path(core.cached_tts_path(mid)).stat().st_size

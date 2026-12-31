@@ -142,6 +142,12 @@ class SegmentDelivery:
             except asyncio.CancelledError:
                 if not rt.sound_stopped:
                     raise
+            except OSError as exc:
+                # 首块已经交付。缓存写入失败只结算一次播放错误，不再报告合成失败。
+                log.info("流式朗读缓存写入失败：%s", type(exc).__name__)
+                await self.events.emit(
+                    "playback.error", message_id=row["id"], error="无法写入朗读缓存，请检查磁盘空间和目录权限",
+                )
             except Exception as exc:
                 await self._tts_error(rt, row["id"], exc)
             finally:
@@ -211,9 +217,6 @@ class SegmentDelivery:
             if stream is not None:
                 await stream(play_id)
             status = await rt.wait_play(play_id)
-        except OSError:
-            await self.events.emit("playback.error", message_id=message_id, error=error_text)
-            raise
         finally:
             if rt.current_play_id == play_id:
                 rt.current_play_id = None
