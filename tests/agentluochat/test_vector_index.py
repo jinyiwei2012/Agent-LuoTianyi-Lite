@@ -185,8 +185,50 @@ async def test_unreadable_index_pointer_preserves_published_generation(paths, ba
             with pytest.raises(ModelError, match="暂时无法读取"):
                 await core.memory.build_index()
         assert not backend.requests
-        assert (await core.memory_status())["index"] == previous
+        status = await core.memory_status()
+        assert status["index"] == previous
+        assert status["progress"]["status"] == "error" and "无法读取" in status["progress"]["error"]
         assert [row.id for row in (await core.memory.recall("蓝莓")).items] == [item]
+    finally:
+        await core.shutdown()
+
+
+@pytest.mark.parametrize("stop", ["cancel", "binding", "lock"])
+async def test_rebuild_reports_current_attempt_before_first_batch(paths, backend, stop):
+    core = make_core(paths, backend, index_factory=SQLiteVectorIndex)
+    try:
+        await configure_one_key(core)
+        await core.set_recall_enabled(True)
+        await core.memory.write_item(kind="chat", source_type="manual", source_id="a", content="蓝莓酸奶")
+        published = await core.memory.build_index()
+        backend.requests.clear()
+        events = []
+        core.events.subscribe(events.append)
+        # 旧索引的可用性和本次构建结果要分别呈现，即使尚未执行第一批。
+        assert (await core.start_build_index())["started"]
+        progress = (await core.memory_status())["progress"]
+        assert progress["status"] == "building" and progress["processed"] == 0
+        snapshot = (await core.bootstrap())["memory"]["recall"]
+        assert snapshot["build_active"] and snapshot["progress"] == progress
+        if stop == "binding":
+            await core.save_manual_model("embedding", model="changed-before-dispatch")
+            await asyncio.wait_for(core._index_task, 5)
+            event_type, state, result = "memory.index_error", "mismatch", "error"
+        else:
+            if stop == "lock":
+                async with core.memory._build_lock:
+                    await asyncio.sleep(0)
+                    await asyncio.wait_for(core.cancel_build_index(), 5)
+            else:
+                await core.cancel_build_index()
+            event_type, state, result = "memory.index_updated", "ready", "cancelled"
+        status = await core.memory_status()
+        assert not backend.requests and not status["build_active"]
+        assert status["state"] == state and status["index"] == published
+        assert status["progress"]["status"] == result and status["progress"]["error"]
+        assert (await core.bootstrap())["memory"]["recall"] == status
+        terminal = [e for e in events if e["type"] == event_type]
+        assert terminal[-1]["progress"] == status["progress"] and not terminal[-1]["build_active"]
     finally:
         await core.shutdown()
 

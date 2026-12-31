@@ -25,7 +25,7 @@ PRIVATE = {"set_volume", "set_window_state", "playback_ended", "media_view", "bo
 FILE_COMMANDS = {"preview_archive", "send_image", "set_avatar", "backup"}
 EVENTS = {"present_segment", "message.accepted", "message.updated", "round_finished", "chat.state",
           "chat.error", "tts.error", "playback.error", "settings.updated", "models.updated",
-          "memory.index_updated", "memory.index_progress", "avatar.updated", "avatar.expression",
+          "memory.index_updated", "memory.index_progress", "memory.index_error", "avatar.updated", "avatar.expression",
           "preferences.updated", "dynamics.checked", "moments.updated", "moments.unread", "cache.cleared"}
 
 

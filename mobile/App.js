@@ -80,8 +80,9 @@ function Shell(){
       }
       else if(type==='round_finished')setThinking(false);
       else if(type==='failure'||type.endsWith('.error'))notify(p.error || '操作失败');
-      else if(['memory.index_updated','moments.updated','moments.unread','dynamics.checked'].includes(type)){
-        if (p.reason!=='read' && type!=='memory.index_updated')revision.current++;
+      else if(['memory.index_updated','memory.index_error','moments.updated','moments.unread','dynamics.checked'].includes(type)){
+        if(type==='memory.index_error')notify(p.error || '索引建立失败');
+        if (p.reason!=='read' && !type.startsWith('memory.'))revision.current++;
         attach().catch(fail);
       }
       if(p.expression_id)web.current?.injectJavaScript('window.setExpression?.('+JSON.stringify(p.expression_id)+');true;');

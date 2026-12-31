@@ -822,6 +822,21 @@ def test_models_registry_controls_and_payload_rules(window_factory, qt_app, monk
     ]
 
 
+@pytest.mark.parametrize("result,notice", [("cancelled", "已取消"), ("error", "配置已变更")])
+def test_rebuild_outcome_is_visible_alongside_usable_index(window_factory, qt_app, result, notice):
+    window, engine = window_factory(show=True)
+    settings = _open_settings(window, qt_app)
+    engine.event_received.emit({
+        "type": "memory.index_error" if result == "error" else "memory.index_updated",
+        "state": "ready", "build_active": False, "enabled": True, "indexed_chunks": 1,
+        "counts": {"items": 1, "chunks": 1}, "progress": {"status": result, "error": notice},
+    })
+    _pump(qt_app)
+    assert "已向量化 1" in settings.memory_status.text()
+    assert notice in settings.memory_progress.text() and "已完成" not in settings.memory_progress.text()
+    assert settings.build_index_btn.isEnabled() and not settings.cancel_index_btn.isEnabled()
+
+
 def test_memory_ui_uses_build_active_and_fences_stale_callbacks(window_factory, qt_app, monkeypatch) -> None:
     window, engine = window_factory(show=True)
     settings = _open_settings(window, qt_app)

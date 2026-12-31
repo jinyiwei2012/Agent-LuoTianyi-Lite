@@ -623,6 +623,8 @@ class SettingsDialog(QDialog):
                 )
             else:
                 self.memory_progress.setText("正在建立索引…")
+        elif progress.get("status") == "cancelled":
+            self.memory_progress.setText("上次建立已取消。")
         elif str(progress.get("status") or "") == "error":
             self.memory_progress.setText(
                 "上次建立未完成：" + str(progress.get("error") or reason or "未知原因")

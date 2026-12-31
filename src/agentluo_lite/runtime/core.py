@@ -61,6 +61,13 @@ class _IndexBuild:
     memory: Any
     task: asyncio.Task | None = None
     active: bool = True
+    started: bool = False
+
+    def request_cancel(self) -> None:
+        self.cancel.set()
+        # 首次调度前直接取消 Task 会跳过整个协程，包括取消结果和通知。
+        if self.started and self.task is not None and not self.task.done():
+            self.task.cancel()
 
 
 class Core:
@@ -265,8 +272,7 @@ class Core:
             task.cancel()
         build = self._index_build
         if build is not None and build.task is not None and not build.task.done():
-            build.cancel.set()
-            build.task.cancel()
+            build.request_cancel()
         self._shutdown_task = asyncio.create_task(self._shutdown_owned(), name="core-shutdown")
         return self._shutdown_task
 
@@ -453,6 +459,7 @@ class Core:
     async def bootstrap(self) -> dict[str, Any]:
         profile = self.chat_db.get_profile()
         context = self.chat_db.get_context()
+        recall = self._memory_status_for()
         return {
             "version": "0.1.0",
             "active_round": self.chat.active_round,
@@ -471,7 +478,7 @@ class Core:
             "models": self.config.status(),
             "preferences": self.config.preferences(),
             "settings": self.settings.view(),
-            "memory": self.memory.stats(),
+            "memory": {**recall["counts"], "recall": recall},
             "moments_unread": self.moments.unread_count(),
             "avatar": self.avatar_info(),
             "singing": self.singing.catalog_view(),
@@ -748,7 +755,6 @@ class Core:
         status["profile_version"] = target.profile.version
         status["build_active"] = active
         status["progress"] = target.build_progress()
-        status["counts"] = target.db.counts()
         return status
 
     async def memory_status(self) -> dict[str, Any]:
@@ -770,8 +776,7 @@ class Core:
         task = build.task
         try:
             if task is not None and not task.done():
-                build.cancel.set()
-                task.cancel()
+                build.request_cancel()
                 await wait_future_settled(task)
         finally:
             if self._index_build is build:
@@ -808,6 +813,7 @@ class Core:
         self._index_build = build
         self._index_cancel = cancel_event
         self._index_reserved = True
+        memory.begin_build()
 
         def is_current_build() -> bool:
             return (
@@ -826,7 +832,7 @@ class Core:
                 return
 
             async def send() -> None:
-                if is_current_build():
+                if is_current_build() and build.active:
                     await events.emit(
                         "memory.index_progress", profile_version=profile_version, **payload
                     )
@@ -834,6 +840,7 @@ class Core:
             loop.create_task(send())
 
         async def run() -> None:
+            build.started = True
             cancelled = False
             failure: Exception | None = None
             try:
