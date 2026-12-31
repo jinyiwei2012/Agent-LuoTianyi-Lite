@@ -607,11 +607,10 @@ def _inspect_memories(
 
 
 def upstream_context(data: dict[str, Any]) -> tuple[str, str]:
-    """预览与导入采用同一条来源摘要，优先使用天依的上下文。"""
+    """预览和导入只使用天依的摘要，缺失或为空时也不借用其他角色的上下文。"""
     contexts = data.get("contexts") or []
-    selected = next((row for row in contexts if row.get("character_id") == "luotianyi"), {})
-    summary = selected.get("context_summary") or (contexts[0].get("context_summary") if contexts else "")
-    return str((data.get("profile") or {}).get("description") or ""), str(summary or "")
+    summary = next((row["context_summary"] for row in contexts if row["character_id"] == "luotianyi"), "")
+    return str((data.get("profile") or {}).get("description") or ""), summary
 
 
 def inspect_upstream_v2(path: Path) -> dict[str, Any]:
@@ -625,6 +624,8 @@ def inspect_upstream_v2(path: Path) -> dict[str, Any]:
     conversations = _inspect_conversations(rows["conversations"], envelope["owner"], media["media_ids"])
     _inspect_contexts(rows["contexts"])
     description, summary = upstream_context(data)
+    if not summary:
+        warnings.insert(0, "归档中没有天依的上下文摘要，导入后摘要将留空。")
     for label, text, limit in (("画像", description, PROFILE_LIMIT), ("摘要", summary, SUMMARY_INPUT_LIMIT)):
         if len(text) > limit:
             warnings.insert(0, f"{label}共 {len(text)} 字，完整原文保存在档案内。"
