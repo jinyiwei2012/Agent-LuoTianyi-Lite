@@ -5,7 +5,7 @@ import hashlib
 import json
 import logging
 import secrets as _secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -111,6 +111,8 @@ class SettingsStore:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self._data = self._load()
+        self.tts_consent_epoch = 0
+        self.auto_read_epoch = 0
 
     def _load(self) -> dict[str, Any]:
         if not self.path.is_file():
@@ -140,17 +142,22 @@ class SettingsStore:
     def _validate(self, data: dict[str, Any]) -> None:
         validate_settings(data, reference_stems=reference_audio_stems(self.path))
 
+    def _commit(self, updated: dict[str, Any]) -> None:
+        self._validate(updated)
+        write_json_atomic(self.path, updated)
+        # 一键启用和手动设置共用写入入口。只有成功撤销才使在途任务失效，重新开启不恢复旧授权。
+        tts = updated.get("tts", {})
+        if any(self.get(f"tts.{key}", False) and not tts.get(key, False) for key in ("consent", "enrollment")):
+            self.tts_consent_epoch += 1
+        if self.get("tts.auto_read", True) and not tts.get("auto_read", True):
+            self.auto_read_epoch += 1
+        self._data = updated
+
     def save(self, data: dict[str, Any]) -> None:
-        merged = deep_merge(build_default_settings(), data)
-        self._validate(merged)
-        write_json_atomic(self.path, merged)
-        self._data = merged
+        self._commit(deep_merge(build_default_settings(), data))
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
-        merged = deep_merge(self._data, patch or {})
-        self._validate(merged)
-        write_json_atomic(self.path, merged)
-        self._data = merged
+        self._commit(deep_merge(self._data, patch or {}))
         return self.data
 
     def remove(self, path: str) -> None:
@@ -164,9 +171,7 @@ class SettingsStore:
             node = node[part]
         if isinstance(node, dict) and parts[-1] in node:
             node.pop(parts[-1], None)
-            self._validate(updated)
-            write_json_atomic(self.path, updated)
-            self._data = updated
+            self._commit(updated)
 
 
 @dataclass(frozen=True)
@@ -181,6 +186,8 @@ class Endpoint:
     verification_message: str = ""
     has_key: bool = False
     extra: dict[str, Any] | None = None
+    tts_consent_epoch: int = 0
+    auto_read_epoch: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,6 +292,20 @@ class ModelConfigService:
             verification_message=vmsg,
             has_key=has_key,
             extra={k: v for k, v in cfg.items() if k not in {"base_url", "model", "api_key"}},
+            tts_consent_epoch=self.settings.tts_consent_epoch if purpose == "tts" else 0,
+        )
+
+    def automatic_read_endpoint(self) -> Endpoint | None:
+        """轮次开始时绑定自动朗读。手动验证和音色初始化不受自动开关影响。"""
+        if not self.auto_read() or not self.tts_consent():
+            return None
+        return replace(self.endpoint("tts"), auto_read_epoch=self.settings.auto_read_epoch)
+
+    def read_allowed(self, endpoint: Endpoint) -> bool:
+        if endpoint.tts_consent_epoch != self.settings.tts_consent_epoch or not self.tts_consent():
+            return False
+        return endpoint.auto_read_epoch is None or (
+            endpoint.auto_read_epoch == self.settings.auto_read_epoch and self.auto_read()
         )
 
     def status(self) -> dict[str, Any]:

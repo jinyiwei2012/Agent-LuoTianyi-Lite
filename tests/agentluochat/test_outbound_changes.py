@@ -8,9 +8,10 @@ import pytest
 from agentluo_lite.character.cognition.prompts import ReplyDraft
 from agentluo_lite.infrastructure.models.client import AdmissionDenied, ModelError
 from agentluo_lite.infrastructure.storage.vector_index import SQLiteVectorIndex
+from agentluo_lite.interaction.chat import timing
 from agentluo_lite.interaction.chat.round import ActiveRound
 from agentluo_lite.runtime.core import CoreError
-from tests.agentluochat.conftest import configure_one_key, make_core, wait_until
+from tests.agentluochat.conftest import AutoPlayback, configure_one_key, make_core, wait_until
 
 
 class WaitingSample:
@@ -26,6 +27,7 @@ class WaitingSample:
 
 @pytest.mark.parametrize(("mobile", "action"), [
     (False, "exit"), (True, "exit"), (True, "background_exit"), (False, "revoke"), (True, "revoke"),
+    (False, "regrant"), (True, "regrant"),
 ])
 async def test_one_key_waiting_for_sample_cannot_register_after_shutdown_or_revocation(paths, backend, mobile, action):
     epoch = 1
@@ -35,8 +37,10 @@ async def test_one_key_waiting_for_sample_cannot_register_after_shutdown_or_revo
     save = asyncio.create_task(core.save_one_key("test", "ws-test", activate=True))
     try:
         await wait_until(sample.entered.is_set)
-        if action == "revoke":
+        if action in {"revoke", "regrant"}:
             await core.set_tts_consent(False)
+            if action == "regrant":
+                await core.set_tts_consent(True)
         else:
             if action == "background_exit":
                 epoch = None
@@ -54,7 +58,7 @@ async def test_one_key_waiting_for_sample_cannot_register_after_shutdown_or_revo
 
 
 @pytest.mark.parametrize("model", ["next", "flash"])
-@pytest.mark.parametrize("change", ["consent", "auto_read", "clear_key"])
+@pytest.mark.parametrize("change", ["consent", "auto_read", "regrant", "reenable", "clear_key"])
 async def test_waiting_for_sample_drops_speech_but_delivers_text(paths, backend, model, change):
     core = make_core(paths, backend)
     sample = WaitingSample()
@@ -68,14 +72,18 @@ async def test_waiting_for_sample_drops_speech_but_delivers_text(paths, backend,
             await configure_one_key(core)
             core.chat.delivery.tts_reference_loader = lambda tone: (sample.read_bytes(), "audio/wav", "ref")
         await core.set_tts_consent(True)
-        rt = ActiveRound("test", [])
+        rt = ActiveRound("test", [], tts_endpoint=core.config.automatic_read_endpoint())
         draft = ReplyDraft("保留文字", "保留文字", "normal", "normal")
         task = asyncio.create_task(core.chat.delivery.deliver_say(rt, draft))
         await wait_until(sample.entered.is_set)
-        if change == "consent":
+        if change in {"consent", "regrant"}:
             await core.set_tts_consent(False)
-        elif change == "auto_read":
+            if change == "regrant":
+                await core.set_tts_consent(True)
+        elif change in {"auto_read", "reenable"}:
             await core.set_auto_read(False)
+            if change == "reenable":
+                await core.set_auto_read(True)
         else:
             await core.clear_model_key("tts")
         sample.release.set()
@@ -86,10 +94,49 @@ async def test_waiting_for_sample_drops_speech_but_delivers_text(paths, backend,
         assert not any(e["type"] in {"play", "playback.error"} for e in events)
         # 关闭朗读属于正常操作，配置失效仍需明确提示。
         assert any(e["type"] == "tts.error" for e in events) == (change == "clear_key")
+        if change in {"reenable", "regrant"}:
+            # 同轮后续段落同样失去授权。
+            await asyncio.wait_for(core.chat.delivery.deliver_say(rt, draft), 5)
+            assert len(core.chat_db.messages_for_round("test")) == 2
+            assert not backend.requests
+            assert not any(e["type"] in {"play", "tts.error", "playback.error"} for e in events)
         if model == "next" and change == "auto_read":
             assert (await core.verify_model("tts"))["ok"]  # 单独授权的验证不依赖自动朗读。
     finally:
         sample.release.set()
+        await core.shutdown()
+
+
+@pytest.mark.parametrize("setting", ["set_auto_read", "set_tts_consent"])
+async def test_renewed_permission_only_allows_the_next_round(paths, backend, monkeypatch, setting):
+    handler = backend.handler
+
+    async def toggle_before_first_draft(request):
+        response = handler(request)
+        if request.method == "POST" and backend.requests[-1]["body"].get("stream") and backend.chat_responses:
+            toggle = getattr(core, setting)
+            await toggle(False)
+            await toggle(True)
+        return response
+
+    monkeypatch.setattr(timing, "WAIT_AFTER_INPUT", 0.01)
+    monkeypatch.setattr(backend, "handler", toggle_before_first_draft)
+    backend.chat_responses.extend(["[中性]旧轮次文字。", "[中性]新轮次文字。"])
+    core = make_core(paths, backend)
+    try:
+        await configure_one_key(core)
+        await core.set_tts_consent(True)
+        playback = AutoPlayback(core)
+        await core.start()
+        for text in ("第一条", "第二条"):
+            await core.send_text(text)
+            await wait_until(lambda: not core.chat.has_unfinished_work())
+        shown = [e["message"]["content"] for e in playback.events if e["type"] == "present_segment"]
+        assert shown == ["旧轮次文字。", "新轮次文字。"]
+        prompts = [r["body"]["input"]["text_prompt"] for r in backend.requests if "SpeechSynthesizer" in r["url"]]
+        assert len(prompts) == 1 and "新轮次文字" in prompts[0] and "旧轮次文字" not in prompts[0]
+        assert len(playback.plays) == 1
+    finally:
         await core.shutdown()
 
 

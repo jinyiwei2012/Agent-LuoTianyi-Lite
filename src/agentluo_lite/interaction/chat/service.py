@@ -674,7 +674,9 @@ class ChatService:
             for item in inputs:
                 self.db.update_message(item["id"], round_id=round_id)
                 item["round_id"] = round_id
-        rt = ActiveRound(round_id=round_id, inputs=inputs, proactive=proactive)
+        rt = ActiveRound(
+            round_id=round_id, inputs=inputs, proactive=proactive, tts_endpoint=self.config.automatic_read_endpoint(),
+        )
         self._current = rt
         self._emit_nowait("chat.state", state="thinking", round_id=round_id)
         rt.generation_task = asyncio.create_task(self._generate_round(rt), name=f"chat-gen-{round_id[:8]}")
