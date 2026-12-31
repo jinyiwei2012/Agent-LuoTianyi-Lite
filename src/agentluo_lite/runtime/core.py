@@ -32,7 +32,7 @@ from agentluo_lite.infrastructure.lifecycle import (
 )
 from agentluo_lite.infrastructure.models.client import ModelError, ModelNotReady
 from agentluo_lite.infrastructure.models.config import PURPOSES
-from agentluo_lite.infrastructure.platform.paths import InstallPaths, ProfilePaths
+from agentluo_lite.infrastructure.platform.paths import InstallPaths, PathError, ProfilePaths
 from agentluo_lite.infrastructure.platform.secrets import SecretStore
 from agentluo_lite.infrastructure.storage.archive import (
     ArchiveError,
@@ -1084,10 +1084,13 @@ class Core:
         new_version = self.paths.new_version()
         # 即使代号碰撞，也不能复用旧档的凭据、音色或在失败清理时删除旧档。
         if any((root / new_version).exists() for root in (
-            self.paths.secrets_dir, self.paths.data / "voices", self.paths.indexes, self.paths.cache,
+            self.paths.profiles, self.paths.secrets_dir, self.paths.data / "voices", self.paths.indexes, self.paths.cache,
         )):
             raise ArchiveError("目标档案版本已存在，请重新预览后重试")
-        new_profile = self.paths.create_profile(new_version, activate=False)
+        try:
+            new_profile = self.paths.create_profile(new_version, activate=False)
+        except FileExistsError as exc:
+            raise ArchiveError("目标档案版本已存在，请重新预览后重试") from exc
         try:
             writer_result = await run_settled(writer, new_profile)
             result: dict[str, Any] = {
@@ -1111,8 +1114,15 @@ class Core:
             await switch_profile(self, new_version)
             return result
         except BaseException:
-            if not self._lifecycle.sealed and self.paths.active_version() != new_version:
-                shutil.rmtree(new_profile.directory, ignore_errors=True)
+            if not self._lifecycle.sealed and self.profile.version != new_version:
+                # 切换时若不能保证回滚会封锁写入。未封锁时读取标记失败也要保留原始错误。
+                try:
+                    active = self.paths.active_version()
+                except PathError:
+                    active = self.profile.version
+                    log.warning("清理未提交档案时无法读取 data/current，沿用运行中的档案版本")
+                if active != new_version:
+                    shutil.rmtree(new_profile.directory, ignore_errors=True)
             raise
 
     async def commit_archive(

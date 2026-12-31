@@ -146,19 +146,46 @@ async def test_phone_to_configured_windows(paths, tmp_path, resources_template, 
             await core.shutdown()
 
 
-async def test_restore_never_reuses_previous_credentials_directory(paths, tmp_path, backend, monkeypatch):
+@pytest.mark.parametrize("directory", ["secrets_dir", "profiles"])
+async def test_restore_never_reuses_previous_directory(paths, tmp_path, backend, monkeypatch, directory):
     core = make_core(paths, backend)
     try:
         await _enable(core, "installed", "current-ws")
         original = core.profile.version
         backup = await core.backup(str(tmp_path / "same.zip"))
         preview = await core.preview_archive("lite", backup["path"])
-        (paths.secrets_dir / "used-version").mkdir()
+        existing = getattr(paths, directory) / "used-version"
+        existing.mkdir()
+        (existing / "keep").write_bytes(b"old")
         monkeypatch.setattr(paths, "new_version", lambda: "used-version")
         with pytest.raises(ArchiveError, match="版本已存在"):
             await core.commit_archive(preview["preview_id"], confirm_replace=True)
         assert paths.active_version() == original and core.config.tts_consent()
         assert core.config.endpoint("chat").api_key == "installed"
+        assert (existing / "keep").read_bytes() == b"old"
+    finally:
+        await core.shutdown()
+
+
+async def test_restore_failure_preserves_writer_error_with_unreadable_pointer(paths, tmp_path, backend, monkeypatch):
+    core = make_core(paths, backend)
+    original = core.profile
+
+    def unreadable():
+        raise PathError("无法读取 data/current")
+
+    def fail_write(loaded, profile):
+        monkeypatch.setattr(paths, "active_version", unreadable)
+        raise ArchiveError("写入失败")
+
+    try:
+        backup = await core.backup(str(tmp_path / "source.zip"))
+        preview = await core.preview_archive("lite", backup["path"])
+        monkeypatch.setattr("agentluo_lite.runtime.core.restore_lite_backup_into_profile", fail_write)
+        with pytest.raises(ArchiveError, match="写入失败"):
+            await core.commit_archive(preview["preview_id"], confirm_replace=True)
+        assert list(paths.profiles.iterdir()) == [original.directory]
+        assert core.profile == original
     finally:
         await core.shutdown()
 
