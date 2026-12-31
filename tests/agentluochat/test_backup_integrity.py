@@ -14,6 +14,7 @@ from PIL import Image, PngImagePlugin
 from agentluo_lite.infrastructure.platform.paths import InstallPaths, ProfilePaths
 from agentluo_lite.infrastructure.storage import archive_support
 from agentluo_lite.infrastructure.storage.archive import ArchiveError, inspect_lite_backup, restore_lite_backup_into_profile
+from agentluo_lite.infrastructure.storage.media import MediaError
 from tests.agentluochat.conftest import make_core
 from tests.agentluochat.test_archive import make_v2_payload, package_v2
 from tests.agentluochat.test_mobile_migration import _call, _phone, _pick
@@ -78,7 +79,7 @@ async def test_png_conversion_releases_pixels_even_on_encoding_failure(paths, ba
     try:
         monkeypatch.setattr(Image.Image, "save", observe_save)
         if mode == "F":  # 浮点 TIFF 可解码，但 PNG 不支持浮点像素。
-            with pytest.raises(OSError):
+            with pytest.raises(MediaError, match="PNG"):
                 core.media.save_image_original(source.getvalue())
             assert core.chat_db.scalar("SELECT count(*) FROM media") == 0
         else:
