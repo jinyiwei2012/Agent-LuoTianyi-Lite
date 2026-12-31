@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import stat
 import sys
 from dataclasses import dataclass
 from datetime import datetime
@@ -120,18 +121,34 @@ class InstallPaths:
         version = self.validate_version(version)
         return ProfilePaths(version=version, directory=self.profiles / version).ensure()
 
-    def active_version(self) -> str | None:
+    def _unfinished_first_version(self) -> str | None:
+        """仅在首次创建目录后、写入 current 前中断时复用空目录。"""
+        try:
+            try:
+                entries = self.profiles.iterdir()
+                entry = next(entries, None)
+            except FileNotFoundError:
+                return None
+            if entry is None:
+                return None
+            if next(entries, None) is None and re.fullmatch(r"p[0-9]{14}-[0-9a-f]{4}", entry.name):
+                info = entry.lstat()
+                reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                if stat.S_ISDIR(info.st_mode) and not reparse and not any(entry.iterdir()):
+                    return entry.name
+        except OSError as exc:
+            raise PathError("无法检查已有档案，请检查 data/profiles 的读取权限") from exc
+        raise PathError("已有档案但 data/current 缺失，请核对 data/profiles 并恢复原档案标记") from None
+
+    def active_version(self, *, resume_first: bool = False) -> str | None:
         try:
             value = self.current_file.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
-            try:
-                if not any(self.profiles.iterdir()):
-                    return None
-            except FileNotFoundError:
-                return None
-            except OSError as exc:
-                raise PathError("无法检查已有档案，请检查 data/profiles 的读取权限") from exc
-            raise PathError("已有档案但 data/current 缺失，请核对 data/profiles 并恢复原档案标记") from None
+            version = self._unfinished_first_version()
+            if version is not None and resume_first:
+                self.switch_current(version)
+                return version
+            return None
         except (OSError, UnicodeError) as exc:
             raise PathError("无法读取 data/current，请检查权限或恢复原档案标记") from exc
         if not _VERSION_RE.fullmatch(value):
@@ -182,7 +199,7 @@ class InstallPaths:
 
     def ensure_active_profile(self) -> ProfilePaths:
         self.ensure()
-        version = self.active_version()
+        version = self.active_version(resume_first=True)
         if version is None:
             return self.create_profile()
         return self.profile(version)

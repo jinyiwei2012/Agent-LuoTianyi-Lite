@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from agentluo_lite.infrastructure.platform.paths import PathError
+from agentluo_lite.infrastructure.platform.paths import InstallPaths, PathError
 from agentluo_lite.infrastructure.storage.archive import ArchiveError
 from tests.agentluochat.conftest import make_core
 from tests.agentluochat.test_mobile_migration import _call, _phone
@@ -24,6 +24,34 @@ def test_first_pointer_write_can_retry_after_permission_error(paths, monkeypatch
     assert not paths.current_file.exists()
     assert not list(paths.profiles.iterdir())
     assert paths.ensure_active_profile().version == paths.active_version()
+
+
+def test_first_creation_resumes_after_interruption_before_switch(paths, monkeypatch):
+    def interrupted(version):
+        raise SystemExit
+
+    monkeypatch.setattr(paths, "switch_current", interrupted)
+    with pytest.raises(SystemExit):
+        paths.ensure_active_profile()
+    candidate, = paths.profiles.iterdir()
+    assert not list(candidate.iterdir()) and not paths.current_file.exists()
+    restarted = InstallPaths(paths.root)
+    profile = restarted.ensure_active_profile()
+    assert profile.directory == candidate and profile.version == restarted.active_version()
+    assert profile.chat_db.exists() and profile.memory_db.exists()
+    assert list(paths.profiles.iterdir()) == [candidate]
+
+
+@pytest.mark.parametrize("other", ["unknown", "second"])
+def test_missing_pointer_never_claims_an_unidentified_empty_directory(paths, other):
+    paths.ensure()
+    (paths.profiles / ("unknown" if other == "unknown" else paths.new_version())).mkdir()
+    if other == "second":
+        (paths.profiles / "another").mkdir()
+    entries = set(paths.profiles.iterdir())
+    with pytest.raises(PathError, match="data/current"):
+        paths.ensure_active_profile()
+    assert not paths.current_file.exists() and set(paths.profiles.iterdir()) == entries
 
 
 def test_transient_pointer_read_error_cannot_replace_profile(paths, monkeypatch):
