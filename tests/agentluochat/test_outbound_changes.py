@@ -1,6 +1,7 @@
 """发出下一次请求前重新判断退出状态、授权、配置和长期回忆材料。"""
 
 import asyncio
+import json
 import threading
 
 import pytest
@@ -12,6 +13,7 @@ from agentluo_lite.interaction.chat import timing
 from agentluo_lite.interaction.chat.round import ActiveRound
 from agentluo_lite.runtime.core import CoreError
 from tests.agentluochat.conftest import AutoPlayback, configure_one_key, make_core, wait_until
+from tests.agentluochat.test_android_session import make_session
 
 
 class WaitingSample:
@@ -136,6 +138,49 @@ async def test_renewed_permission_only_allows_the_next_round(paths, backend, mon
         prompts = [r["body"]["input"]["text_prompt"] for r in backend.requests if "SpeechSynthesizer" in r["url"]]
         assert len(prompts) == 1 and "新轮次文字" in prompts[0] and "旧轮次文字" not in prompts[0]
         assert len(playback.plays) == 1
+    finally:
+        await core.shutdown()
+
+
+@pytest.mark.parametrize("mobile", [False, True])
+@pytest.mark.parametrize("switch_after", [None, 800, 1200])
+async def test_profile_maintenance_never_redirects_a_partial_cycle(
+    paths, tmp_path, resources_template, backend, monkeypatch, mobile, switch_after,
+):
+    original = backend.handler
+
+    async def switch_during_response(request):
+        response = original(request)
+        if backend.requests[-1]["body"]["max_tokens"] == switch_after:
+            await core.save_manual_model("function", base_url="https://replacement.invalid/v1", api_key="replacement")
+        return response
+
+    monkeypatch.setattr(backend, "handler", switch_during_response)
+    session = make_session(tmp_path / "phone", resources_template, backend) if mobile else None
+    core = session.core if session else make_core(paths, backend)
+    try:
+        if session:
+            req = dict(**session.envelope(), op_id="create", command="create_profile", args={})
+            assert (await session.request("invoke", req))["ok"]
+        await core.save_manual_model("function", base_url="https://original.invalid/v1", api_key="original")
+        current = "甲" * 99 + "。" + "乙" * 99 + "。"
+        core.chat_db.execute("UPDATE user_profile SET description=? WHERE id=1", (current,))
+        for i in range(2):
+            core.chat_db.add_message(
+                id=str(i), role="user", kind="text", content="我喜欢看星星", status="displayed",
+                created_at="2026-03-01T16:30:00+00:00",
+            )
+        core.maintenance.raw_context_limit = 1
+        backend.function_responses.extend([
+            "摘要", json.dumps({"add": [{"new": "喜欢看星星", "quote": "喜欢看星星"}], "correct": []}),
+            '{"order":[0,1,2]}',
+        ])
+        result = await core.maintenance.run_cycle(force_profile=True)
+        expected = {None: [800, 1200, 400], 800: [800], 1200: [800, 1200]}[switch_after]
+        assert [r["body"]["max_tokens"] for r in backend.requests] == expected
+        assert all(r["url"] == "https://original.invalid/v1/chat/completions" for r in backend.requests)
+        assert result["profile_updated"] == (switch_after is None)
+        assert core.chat_db.get_profile()["description"] == (current if switch_after else current[:100] + "喜欢看星星")
     finally:
         await core.shutdown()
 
