@@ -555,6 +555,72 @@ def test_engine_repeated_send_joins_pending_command_and_replays_receipt(install_
         assert engine.wait(8000)
 
 
+def test_engine_ui_sequence_survives_eviction_and_legacy_limit(install_root, monkeypatch):
+    engine = EngineThread(install_root, transport=httpx.MockTransport(lambda request: httpx.Response(500)))
+    ready = threading.Event()
+    release = threading.Event()
+    outcomes = []
+    calls = 0
+
+    async def counted(core, state):
+        nonlocal calls
+        calls += 1
+        number = calls
+        if state == "picker_open":
+            assert await asyncio.to_thread(release.wait, 10)
+        return number
+
+    monkeypatch.setitem(engine_module.COMMANDS, "input_state", counted)
+    monkeypatch.setattr(engine_module, "_LEGACY_ID_LIMIT", 1)
+    engine.ready.connect(lambda boot: ready.set(), Qt.ConnectionType.DirectConnection)
+    engine.result.connect(outcomes.append, Qt.ConnectionType.DirectConnection)
+    engine.start()
+    try:
+        assert ready.wait(8)
+        version = engine.core.profile.version
+
+        def send(op, state="typing"):
+            engine.invoke(op, "input_state", (state,), expected_profile_version=version)
+
+        send("legacy")
+        send("another")
+        send("legacy")
+        _wait_until(lambda: len(outcomes) == 3)
+        assert outcomes[0] == outcomes[2] and outcomes[0]["value"] == 1
+        assert not outcomes[1]["ok"] and "ui-N" in outcomes[1]["error"]
+
+        # 用户操作仍可持续投递。最早的选图迟迟未结束，其重投仍应加入原操作。
+        outcomes.clear()
+        last = 2049
+        send("ui-1", "picker_open")
+        for n in range(2, last + 1):
+            send(f"ui-{n}")
+        _wait_until(lambda: len(outcomes) == last - 1, timeout=8)
+        assert all(item["ok"] for item in outcomes)
+        oldest = outcomes[-96]
+        expired = outcomes[-97]
+        outcomes.clear()
+        send("ui-1", "picker_open")
+        send(oldest["id"])
+        send(expired["id"])
+        send("ui-2")
+        send("legacy")
+        _wait_until(lambda: len(outcomes) == 4)
+        assert outcomes[0] == oldest
+        assert [item["error_type"] for item in outcomes[-3:]] == ["Expired"] * 3
+        outcomes.clear()
+        release.set()
+        _wait_until(lambda: len(outcomes) == 2)
+        send("ui-1", "picker_open")
+        _wait_until(lambda: len(outcomes) == 3)
+        assert [item["value"] for item in outcomes] == [2, 2, 2]
+        assert calls == last + 1
+    finally:
+        release.set()
+        engine.request_shutdown()
+        assert engine.wait(8000)
+
+
 def test_main_shutdown_never_terminates_and_waits_for_local_settlement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     calls: list[tuple[str, Any]] = []
 
