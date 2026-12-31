@@ -342,7 +342,7 @@ class ChatService:
             row = self.db.add_message(
                 id=message_id, role="user", kind="text", content=content, model_content=content,
                 status="displayed", created_at=ts,
-                meta_json=json.dumps({"awaiting_reply": True}) if self._begin_round else "{}",
+                meta_json=json.dumps({"awaiting_reply": True}),
             )
             await self._accept_input(row)
             return {"message_id": message_id, "seq": row["seq"]}
@@ -383,7 +383,7 @@ class ChatService:
                 row = self.db.add_message(
                     id=message_id, role="user", kind="image", content="[图片]", model_content="",
                     media_id=record_id, status="displayed", created_at=ts,
-                    meta_json=json.dumps({"image_status": "pending", **({"awaiting_reply": True} if self._begin_round else {})}),
+                    meta_json=json.dumps({"image_status": "pending", "awaiting_reply": True}),
                 )
                 accepted = True
                 await self._accept_input(row, image_endpoint=endpoint)
@@ -798,16 +798,16 @@ class ChatService:
             else:
                 status = "completed"
             self.db.finalize_round(rt.round_id, status)
-            if self._begin_round:
-                for row in user_rows:
-                    self._set_message_flags(row["id"], awaiting_reply=False)
             if rt.generation_error and not char_rows:
                 for r in user_rows:
                     self._mark_unanswered(r["id"])
                 if not rt.proactive:
                     await self._emit("chat.error", round_id=rt.round_id, error=rt.generation_error or "生成失败")
-            elif rt.generation_error:
-                await self._emit("chat.error", round_id=rt.round_id, error=rt.generation_error or "生成中断", partial=True)
+            else:
+                for row in user_rows:
+                    self._set_message_flags(row["id"], awaiting_reply=False)
+                if rt.generation_error:
+                    await self._emit("chat.error", round_id=rt.round_id, error=rt.generation_error or "生成中断", partial=True)
             # 本地记忆正本写入（不调用远端向量）
             if user_rows or char_rows:
                 try:
