@@ -43,6 +43,54 @@ def make_session(tmp_path, resources_template, backend):
     return host.Session(tmp_path, resources_template, Device(), transport=httpx.MockTransport(backend.handler))
 
 
+async def test_reattach_recovers_cache_clear_even_if_event_was_lost(tmp_path, resources_template, backend, monkeypatch):
+    session = make_session(tmp_path, resources_template, backend)
+    try:
+        session.marker.touch()
+        initial = await session.attach()
+        cache = session.core.chat.tts_cache_dir
+        held = cache / "older.wav"
+        held.write_bytes(b"held")
+        (cache / "other.wav").write_bytes(b"other")
+        unlink = Path.unlink
+
+        def locked(path, *args, **kwargs):
+            if path == held:
+                raise PermissionError
+            return unlink(path, *args, **kwargs)
+
+        req = dict(**session.envelope(), op_id="clear", command="clear_cache", args={})
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", locked)
+            assert (await session.request("invoke", req))["result"] == {"freed": 5, "failed": 1}
+        event = next(e for e in session.device.events if e["type"] == "cache.cleared")
+        state = await session.attach()
+        assert state["seq"] >= event["seq"]
+        assert state["cache_revision"] == event["payload"]["cache_revision"] == initial["cache_revision"] + 1
+        assert state["retained_ids"] == event["payload"]["retained_ids"] == ["older"]
+        assert str(cache) not in json.dumps(state)
+        # 切换失败后页面还属于原档案，重装服务也不能让清理代次倒退。
+        core = session.core
+        backup = await core.backup(str(tmp_path / "switch.zip"))
+        preview = await core.preview_archive("lite", backup["path"])
+
+        def deny_switch(version):
+            raise PermissionError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(core.paths, "switch_current", deny_switch)
+            with pytest.raises(PermissionError):
+                await core.commit_archive(preview["preview_id"], confirm_replace=True)
+        recovered = await session.attach()
+        assert recovered["profile_version"] == state["profile_version"]
+        assert recovered["cache_revision"] == state["cache_revision"] and recovered["retained_ids"] == ["older"]
+        assert (await session.request("invoke", dict(req, op_id="retry")))["result"]["freed"] == 4
+        final = await session.attach()
+        assert final["cache_revision"] == state["cache_revision"] + 1 and final["retained_ids"] == []
+    finally:
+        await session.core.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_creation_and_reopen(tmp_path, resources_template, backend):
     session = make_session(tmp_path, resources_template, backend)

@@ -45,7 +45,6 @@ class Session:
         self.device = device
         self.runtime_id = uuid.uuid4().hex
         self.seq = 0
-        self.cache_revision = 0
         self.requests = OrderedDict()
         self.pending = {}
         self.previews = {}
@@ -98,8 +97,6 @@ class Session:
         name = event["type"]
         if event.get("profile_version", self.core.profile.version) != self.core.profile.version:
             return
-        if name == "cache.cleared":
-            self.cache_revision += 1
         if name in {"play", "play_pcm", "play_stop"}:
             await self.audio.consume(event)
         elif name in EVENTS:
@@ -111,8 +108,9 @@ class Session:
                 await self.core.start(check_diary=not self.just_migrated)
         snapshot = self.project(await self.core.bootstrap())
         snapshot["audio"] = self.audio.state()
+        cache = self.core.cache
         return dict(**self.envelope(), seq=self.seq, created=self.created,
-                    cache_revision=self.cache_revision, snapshot=snapshot)
+                    cache_revision=cache.revision, retained_ids=cache.retained_ids, snapshot=snapshot)
 
     async def visibility(self, enabled):
         await self.core.set_window_state("foreground" if enabled else "tray")
