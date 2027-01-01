@@ -179,6 +179,134 @@ async def test_cache_clear_allows_playback_but_switch_and_exit_wait_for_deletion
         await core.shutdown()
 
 
+async def test_cache_clear_retains_active_final_audio_while_chat_busy(paths, backend, monkeypatch):
+    core = make_core(paths, backend)
+    root = core.chat.tts_cache_dir
+    final = root / "active.wav"
+    temp = root / "stream.wav.tmp"
+    final.write_bytes(b"final")
+    temp.write_bytes(b"pcm")
+    events = []
+    core.events.subscribe(events.append)
+    try:
+        # 清理开始前已展示本轮消息，新订阅收不到事件；本轮未结束，message.updated 迟到。
+        await core.chat.events.emit("present_segment", round_id="r", message={"id": "active"})
+        unfinished = True
+        monkeypatch.setattr(core.chat, "has_unfinished_work", lambda: unfinished)
+        assert await core.clear_cache() == {"freed": 0, "failed": 0}
+        assert final.read_bytes() == b"final"
+        assert temp.read_bytes() == b"pcm"
+        cleared = [event for event in events if event["type"] == "cache.cleared"]
+        assert len(cleared) == 1
+        assert cleared[0]["retained_ids"] == ["active", "stream"]
+        assert core.cache.retained_ids == ["active", "stream"]
+        assert core.cache.revision == 1
+        # 迟到的更新不会恢复已删除的文件；清理时保留下来的文件仍可重播。
+        await core.chat.events.emit("message.updated", message={"id": "active", "replay_path": str(final)})
+        assert core.cached_tts_path("active") == str(final)
+        unfinished = False
+        assert await core.clear_cache() == {"freed": 8, "failed": 0}
+        assert not final.exists() and not temp.exists()
+        assert core.cache.retained_ids == []
+    finally:
+        await core.shutdown()
+
+
+@pytest.mark.parametrize("event_type", ["present_segment", "message.updated"])
+async def test_cache_clear_protects_audio_delivered_during_deletion(paths, backend, monkeypatch, event_type):
+    core = make_core(paths, backend)
+    files = [core.chat.tts_cache_dir / "first.wav", core.chat.tts_cache_dir / "second.wav"]
+    payloads = {files[0]: b"1234", files[1]: b"567890"}
+    for path, data in payloads.items():
+        path.write_bytes(data)
+    entered = threading.Event()
+    release = threading.Event()
+    order = []
+    unlink = Path.unlink
+
+    def slow(path, *args, **kwargs):
+        if path in payloads and not entered.is_set():
+            order.append(path)
+            entered.set()
+            assert release.wait(8)
+        return unlink(path, *args, **kwargs)
+
+    try:
+        monkeypatch.setattr(Path, "unlink", slow)
+        monkeypatch.setattr(core.chat, "has_unfinished_work", lambda: False)
+        events = []
+        core.events.subscribe(events.append)
+        clearing = asyncio.create_task(core.clear_cache())
+        assert await asyncio.to_thread(entered.wait, 5)
+        # 删除线程暂停在第一个文件上；另一个已进入扫描快照的文件此时才收到交付/发布事件。
+        gate = order[0]
+        target = next(path for path in files if path != gate)
+        if event_type == "present_segment":
+            await core.chat.events.emit("present_segment", round_id="r", message={"id": target.stem})
+        else:
+            await core.chat.events.emit("message.updated", message={"id": target.stem, "replay_path": str(target)})
+        release.set()
+        assert await asyncio.wait_for(clearing, 5) == {"freed": len(payloads[gate]), "failed": 0}
+        assert not gate.exists()
+        assert target.read_bytes() == payloads[target]
+        cleared = [event for event in events if event["type"] == "cache.cleared"]
+        assert len(cleared) == 1
+        assert cleared[0]["retained_ids"] == [target.stem]
+        assert core.cache.retained_ids == [target.stem]
+        assert core.cache.revision == 1
+    finally:
+        release.set()
+        await core.shutdown()
+
+
+@pytest.mark.parametrize("event_type", ["present_segment", "message.updated"])
+async def test_cache_clear_rechecks_protection_after_metadata_before_unlink(
+    paths, backend, monkeypatch, event_type,
+):
+    core = make_core(paths, backend)
+    target = core.chat.tts_cache_dir / "target.wav"
+    target.write_bytes(b"audio")
+    entered = threading.Event()
+    release = threading.Event()
+    stat = Path.stat
+    is_file = Path.is_file
+
+    def fast_is_file(path, *args, **kwargs):
+        if path == target:
+            return True
+        return is_file(path, *args, **kwargs)
+
+    def slow_stat(path, *args, **kwargs):
+        if path == target and not entered.is_set():
+            entered.set()
+            assert release.wait(8)
+        return stat(path, *args, **kwargs)
+
+    try:
+        monkeypatch.setattr(Path, "is_file", fast_is_file)
+        monkeypatch.setattr(Path, "stat", slow_stat)
+        monkeypatch.setattr(core.chat, "has_unfinished_work", lambda: False)
+        events = []
+        core.events.subscribe(events.append)
+        clearing = asyncio.create_task(core.clear_cache())
+        assert await asyncio.to_thread(entered.wait, 5)
+        # 工作线程已在保护检查后、unlink 前暂停；此时到达的事件也必须保住文件。
+        if event_type == "present_segment":
+            await core.chat.events.emit("present_segment", round_id="r", message={"id": "target"})
+        else:
+            await core.chat.events.emit("message.updated", message={"id": "target", "replay_path": str(target)})
+        release.set()
+        assert await asyncio.wait_for(clearing, 5) == {"freed": 0, "failed": 0}
+        assert target.read_bytes() == b"audio"
+        cleared = [event for event in events if event["type"] == "cache.cleared"]
+        assert len(cleared) == 1 and cleared[0]["retained_ids"] == ["target"]
+        assert core.cache.retained_ids == ["target"]
+        assert core.cache.revision == 1
+    finally:
+        release.set()
+        await core.shutdown()
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows 打包脚本")
 @pytest.mark.parametrize("case", ["failure", "missing", "stale", "installed", "success"])
 def test_windows_build_reports_only_new_executable(tmp_path, case):

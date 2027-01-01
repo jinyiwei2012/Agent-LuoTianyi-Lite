@@ -91,6 +91,20 @@ def _package_raw(path, raw):
     return path
 
 
+def _package_manifest_warnings(path, payload, files, manifest_warnings, data_warnings):
+    data_payload = {**payload, "warnings": data_warnings}
+    data = json.dumps(data_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    members = {"data.json": data, **files}
+    manifest = {k: payload[k] for k in ("format", "version", "scope")}
+    manifest["warnings"] = manifest_warnings
+    manifest["files"] = {name: hashlib.sha256(blob).hexdigest() for name, blob in members.items()}
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as package:
+        package.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False).encode("utf-8"))
+        for name, blob in members.items():
+            package.writestr(name, blob)
+    return path
+
+
 def test_utf8_bom_escapes_and_large_record_with_trailing_manifest(tmp_path):
     payload, _ = make_v2_payload()
     text = ('行内 ", ] } [ { \\ \n星🌙' * 30000) + "结束"
@@ -150,3 +164,93 @@ def test_reject_second_json_document_even_with_valid_checksum(tmp_path):
     raw = json.dumps(payload).encode() + b"\r\n {}"
     with pytest.raises(ArchiveError, match="JSON"):
         inspect_upstream_v2(_package_raw(tmp_path / "tail.zip", raw))
+
+
+def test_warnings_lists_are_bounded_on_both_sides_and_must_match(tmp_path, monkeypatch):
+    from agentluo_lite.infrastructure.storage import upstream_archive, upstream_json
+
+    payload, files = make_v2_payload()
+    payload["warnings"] = ["w1", "w2", "w3", "w4", "w5"]
+    source = package_v2(tmp_path / "warnings.zip", payload, files)
+    with monkeypatch.context() as patch:
+        patch.setattr(upstream_json, "MAX_RECORDS", 5)
+        patch.setattr(upstream_archive, "MAX_RECORDS", 5)
+        assert inspect_upstream_v2(source)["warnings"] == payload["warnings"]
+    with monkeypatch.context() as patch:
+        patch.setattr(upstream_json, "MAX_RECORDS", 4)
+        with pytest.raises(ArchiveError, match="warnings 列表非法"):
+            inspect_upstream_v2(source)
+    with monkeypatch.context() as patch:
+        patch.setattr(upstream_archive, "MAX_RECORDS", 4)
+        with pytest.raises(ArchiveError, match="manifest warnings 非法"):
+            inspect_upstream_v2(source)
+    mismatched, _ = make_v2_payload()
+    raw = json.dumps({**mismatched, "warnings": ["other"]}).encode()
+    with pytest.raises(ArchiveError, match="不一致"):
+        inspect_upstream_v2(_package_raw(tmp_path / "mismatch.zip", raw))
+
+
+def test_manifest_warnings_are_capped_while_streaming(tmp_path, monkeypatch):
+    from agentluo_lite.infrastructure.storage import upstream_json
+
+    payload, files = make_v2_payload()
+    source = _package_manifest_warnings(
+        tmp_path / "manifest-warnings.zip", payload, files, ["w1", "w2", "w3"], ["w1"],
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(upstream_json, "MAX_RECORDS", 2)
+        # 数据侧只有 1 条 warnings，若清单先被完整解析，只会得到两侧不一致。
+        with pytest.raises(ArchiveError, match="warnings 列表非法"):
+            inspect_upstream_v2(source)
+    truncated = tmp_path / "manifest-truncated.zip"
+    with zipfile.ZipFile(truncated, "w") as package:
+        package.writestr("manifest.json", b'{"warnings":["w1","w2","w3"],"files":')
+        package.writestr("data.json", b"{}")
+    with monkeypatch.context() as patch:
+        patch.setattr(upstream_json, "MAX_RECORDS", 2)
+        # 超限后立即停止，不会继续解析清单中损坏的后续内容。
+        with pytest.raises(ArchiveError, match="warnings 列表非法"):
+            inspect_upstream_v2(truncated)
+
+
+@pytest.mark.parametrize("summary", [" \t\r\n\u3000", ""])
+def test_blank_tianyi_summary_is_treated_as_missing_for_preview_and_import(paths, tmp_path, summary):
+    from agentluo_lite.infrastructure.storage.chat_db import ChatDB
+
+    payload, files = make_v2_payload()
+    payload["contexts"][0]["context_summary"] = summary
+    source = package_v2(tmp_path / "blank-summary.zip", payload, files)
+    archive = inspect_upstream_v2(source)
+    assert any("天依的上下文摘要" in warning for warning in archive["warnings"])
+    candidate = paths.create_profile(activate=False)
+    result = import_upstream_into_profile(archive, candidate, base_settings={})
+    assert result["profile_version"] == candidate.version
+    chat = ChatDB(candidate.chat_db)
+    try:
+        assert chat.get_imported_context() == {"profile": payload["profile"]["description"], "summary": ""}
+        assert chat.get_context()["summary"] == ""
+    finally:
+        chat.close()
+
+
+def test_single_large_record_does_not_keep_multiple_full_buffers():
+    from agentluo_lite.infrastructure.storage.upstream_json import read_upstream_data
+
+    size = 16 * 1024 * 1024
+    raw = '{"记录":[{"text":"'.encode() + b"x" * size + '"},{"note":"星"}]}'.encode()
+    blocks = (raw[i:i + 256 * 1024] for i in range(0, len(raw), 256 * 1024))
+    own_trace = not tracemalloc.is_tracing()
+    if own_trace:
+        tracemalloc.start()
+    try:
+        start = tracemalloc.get_traced_memory()[0]
+        result = read_upstream_data(blocks)
+        peak = tracemalloc.get_traced_memory()[1] - start
+    finally:
+        if own_trace:
+            tracemalloc.stop()
+    text = result["记录"][0]["text"]
+    assert len(text) == size and text[:32] == "x" * 32 and text[-32:] == "x" * 32
+    assert result["记录"][1]["note"] == "星"
+    if own_trace:
+        assert peak < size * 5 // 2

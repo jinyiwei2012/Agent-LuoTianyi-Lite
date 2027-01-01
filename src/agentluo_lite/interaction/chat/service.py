@@ -308,8 +308,9 @@ class ChatService:
     # ------------------------------------------------------------------ 对外命令
     def _recover_interrupted(self) -> None:
         # 兼容旧版桌面端没有 awaiting_reply 的未完成图片。启动不重发识图请求。
+        # 只按字段名筛选候选，具体状态交给 row_meta 解析，避免依赖 JSON 的空格格式。
         rows = self.db.query("""SELECT m.* FROM messages m WHERE m.role='user'
-            AND m.read_only=0 AND m.history_only=0 AND (m.meta_json LIKE '%"awaiting_reply": true%'
+            AND m.read_only=0 AND m.history_only=0 AND (m.meta_json LIKE '%"awaiting_reply"%'
             OR (m.kind='image' AND m.meta_json LIKE '%"pending"%'))""")
         live = {item["id"] for item in self._pending}
         for row in rows:

@@ -62,6 +62,7 @@ class _IndexBuild:
     task: asyncio.Task | None = None
     active: bool = True
     started: bool = False
+    outcome: str = ""
 
     def request_cancel(self) -> None:
         self.cancel.set()
@@ -858,6 +859,13 @@ class Core:
                 if self._index_build is build:
                     build.active = False
                     self._index_reserved = False
+            if cancelled:
+                # 发布成功后的清理阶段被取消不撤销 ready 结果，回执需按实际终态判断。
+                build.outcome = str(memory.build_progress().get("status") or "cancelled")
+            elif failure is not None:
+                build.outcome = "error"
+            else:
+                build.outcome = "ready"
             if not is_current_build():
                 if cancelled:
                     raise asyncio.CancelledError
@@ -891,7 +899,9 @@ class Core:
             memory = self.memory
             profile_version = self.profile.version
             generation = self._profile_generation
+            live_before = self._index_is_live()
             await self._cancel_live_index()
+            reset = False
             if self._index_build is build_before and not self._index_is_live():
                 reset = memory.reset_orphaned_build()
                 if (
@@ -903,7 +913,10 @@ class Core:
                     await self.events.emit(
                         "memory.index_updated", **self._memory_status_for(memory, build_active=False)
                     )
-            return {"cancelled": True}
+            cancelled = reset or (
+                live_before and build_before is not None and build_before.outcome == "cancelled"
+            )
+            return {"cancelled": cancelled}
         finally:
             permit.release()
 

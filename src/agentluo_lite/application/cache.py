@@ -2,13 +2,51 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+import queue
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from agentluo_lite.infrastructure.events import EventBus
 from agentluo_lite.infrastructure.lifecycle import run_settled
+
+_AUDIO_SUFFIXES = {".wav", ".mp3", ".pcm"}
+
+
+class _Protection:
+    """清理期间的音频保护集合；事件线程不阻塞，工作线程在删除决定中合并新事件。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._protected: set[str] = set()
+
+    def record(self, message_id: str) -> None:
+        # 事件线程不能等待工作线程可能阻塞的 unlink；抢不到锁时先排队，等下一次删除决定合并。
+        if self._lock.acquire(blocking=False):
+            try:
+                self._protected.add(message_id)
+            finally:
+                self._lock.release()
+        else:
+            self._pending.put(message_id)
+
+    @contextmanager
+    def locked(self) -> Iterator[set[str]]:
+        with self._lock:
+            while True:
+                try:
+                    self._protected.add(self._pending.get_nowait())
+                except queue.Empty:
+                    break
+            yield self._protected
+
+    def is_protected(self, message_id: str) -> bool:
+        with self.locked() as protected:
+            return message_id in protected
 
 
 @dataclass
@@ -33,23 +71,24 @@ class ProfileCache:
 
     async def clear_cache(self, *, writing: Callable[[], bool]) -> dict[str, Any]:
         async with self._lock:
-            # 扫描和删除都在工作线程中执行。扫描期间新交付的消息可能已经开始写临时流，
-            # 删除期间完成的音频也不能被随后发出的清理事件误判为失效。
-            started: set[str] = set()
+            # 扫描和删除都在工作线程中执行。扫描期间新交付的消息可能已经开始写临时流；
+            # 删除期间收到的交付/发布事件也不能使用启动前快照，工作线程在最终删除决定里复合并复查。
+            protection = _Protection()
             published: set[str] = set()
 
             def observe(event: dict[str, Any]) -> None:
                 row = event.get("message") or {}
                 if event["type"] == "present_segment":
-                    started.add(row["id"])
+                    protection.record(row["id"])
                 elif event["type"] == "message.updated" and row.get("replay_path"):
                     published.add(row["id"])
+                    protection.record(row["id"])
 
             unsubscribe = self.events.subscribe(observe)
             try:
                 files = await run_settled(lambda: list(self.root.rglob("*")))
                 freed, failed, retained, deleted = await run_settled(
-                    self._remove_files, files, writing(), started | published,
+                    self._remove_files, files, writing(), protection,
                 )
             finally:
                 unsubscribe()
@@ -61,23 +100,37 @@ class ProfileCache:
             return {"freed": freed, "failed": failed}
 
     def _remove_files(
-        self, files: list[Path], writing: bool, protected: set[str],
+        self, files: list[Path], writing: bool, protection: _Protection,
     ) -> tuple[int, int, set[str], set[str]]:
         freed = failed = 0
-        retained = set()
-        deleted = set()
+        retained: set[str] = set()
+        deleted: set[str] = set()
         for child in files:
-            if writing and child.suffix == ".tmp":
-                continue
             audio = child.with_suffix("") if child.suffix == ".tmp" else child
-            if audio.parent == self.root / "tts" and audio.stem in protected:
+            audio_id = audio.stem if audio.parent == self.root / "tts" else None
+            is_audio = child.parent == self.root / "tts" and child.suffix in _AUDIO_SUFFIXES
+            if writing and child.suffix == ".tmp":
+                if audio_id is not None:
+                    retained.add(audio_id)
                 continue
-            is_audio = child.parent == self.root / "tts" and child.suffix in {".wav", ".mp3", ".pcm"}
+            if audio_id is not None and protection.is_protected(audio_id):
+                retained.add(audio_id)
+                continue
+            if writing and is_audio:
+                # 未结束的聊天可能在提交文件与发送 message.updated 之间，清理看不到此前事件。
+                retained.add(child.stem)
+                continue
             try:
                 if child.is_symlink() or not child.is_file():
                     continue
                 size = child.stat().st_size
-                child.unlink()
+                # 读取元数据后仍可能有事件到达：在同一把锁里复查并开始 unlink。
+                # 事件线程争不到锁时只排队，不阻塞主循环等待可能很慢的 unlink。
+                with protection.locked() as protected:
+                    if audio_id is not None and audio_id in protected:
+                        retained.add(audio_id)
+                        continue
+                    child.unlink()
                 freed += size
                 if is_audio:
                     deleted.add(child.stem)

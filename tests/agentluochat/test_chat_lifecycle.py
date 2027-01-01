@@ -54,6 +54,48 @@ asyncio.run(run())
         await core.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_interrupted_recovery_parses_compact_meta_json_once(paths, backend):
+    core = make_core(paths, backend)
+    try:
+        await configure_one_key(core)
+        core.chat_db.add_message(
+            id="compact-text", role="user", kind="text", content="紧凑元数据的消息",
+            model_content="紧凑元数据的消息", status="displayed",
+            meta_json='{"awaiting_reply":true}',
+        )
+        core.chat_db.add_message(
+            id="compact-image", role="user", kind="image", content="[图片]", status="displayed",
+            meta_json='{"image_status":"pending","awaiting_reply":true}',
+        )
+        core.chat_db.add_message(
+            id="compact-false", role="user", kind="text", content="已经处理过的消息",
+            model_content="已经处理过的消息", status="displayed",
+            meta_json='{"awaiting_reply":false}',
+        )
+        await core.start()
+        text = json.loads(core.chat_db.get_message("compact-text")["meta_json"])
+        assert "awaiting_reply" not in text
+        assert text["unanswered"] is True and text["interrupted"] is True
+        image = json.loads(core.chat_db.get_message("compact-image")["meta_json"])
+        assert "awaiting_reply" not in image and image["image_status"] == "failed"
+        assert image["unanswered"] is True and image["interrupted"] is True
+        assert core.chat_db.get_message("compact-false")["meta_json"] == '{"awaiting_reply":false}'
+        snapshot = {
+            message_id: core.chat_db.get_message(message_id)["meta_json"]
+            for message_id in ("compact-text", "compact-image", "compact-false")
+        }
+        await core.shutdown()
+        core = make_core(paths, backend)
+        await core.start()
+        assert {
+            message_id: core.chat_db.get_message(message_id)["meta_json"]
+            for message_id in ("compact-text", "compact-image", "compact-false")
+        } == snapshot
+    finally:
+        await core.shutdown()
+
+
 def _write_song_pack(resources: Path) -> None:
     pack = resources / "song_pack"
     audio = pack / "segments" / "s_star" / "seg01.wav"

@@ -9,6 +9,7 @@ from typing import Any, BinaryIO, Iterator
 
 from agentluo_lite.infrastructure.storage.archive_support import (
     ArchiveError,
+    MAX_RECORDS,
     UPSTREAM_FORMAT,
     UPSTREAM_VERSION,
     _MEDIA_PATH_RE,
@@ -18,7 +19,6 @@ from agentluo_lite.infrastructure.storage.archive_support import (
     _list,
     _member_blocks,
     _parse_materials,
-    _read_json,
     _safe_name,
     _scan_members,
     _text,
@@ -91,10 +91,7 @@ def _read_upstream(path: Path) -> tuple[dict[str, Any], dict[str, str]]:
                 digest.update(block)
                 yield block
 
-        if name == "data.json":
-            documents[name] = read_upstream_data(blocks())
-        else:
-            documents[name] = _read_json(b"".join(blocks()))
+        documents[name] = read_upstream_data(blocks())
         return digest.hexdigest()
 
     digests, _ = _scan_members(path, upstream=True, read=inspect)
@@ -124,7 +121,7 @@ def _validate_envelope(documents: dict[str, Any], digests: dict[str, str]) -> di
         if digests[name] != checksum:
             raise ArchiveError(f"文件校验失败：{name}")
     warnings = manifest.get("warnings")
-    if not isinstance(warnings, list) or not all(isinstance(item, str) for item in warnings):
+    if not isinstance(warnings, list) or len(warnings) > MAX_RECORDS or not all(isinstance(item, str) for item in warnings):
         raise ArchiveError("manifest warnings 非法")
     data = documents["data.json"]
     if not isinstance(data, dict):
@@ -133,7 +130,14 @@ def _validate_envelope(documents: dict[str, Any], digests: dict[str, str]) -> di
         raise ArchiveError("data.json 格式或版本不符")
     if data.get("scope") != "all":
         raise ArchiveError("data.json 范围不是 all")
-    if data.get("warnings") != warnings:
+    data_warnings = data.get("warnings")
+    if (
+        not isinstance(data_warnings, list)
+        or len(data_warnings) > MAX_RECORDS
+        or not all(isinstance(item, str) for item in data_warnings)
+    ):
+        raise ArchiveError("data.json warnings 非法")
+    if data_warnings != warnings:
         raise ArchiveError("manifest 与 data.json 的 warnings 不一致")
     _fields(data, _TOP_FIELDS | set(_BUSINESS_LISTS), "data.json")
     if not (set(data) - (_TOP_FIELDS | set(_BUSINESS_LISTS) | _OPTIONAL_TOP_FIELDS)) == set():
@@ -607,10 +611,10 @@ def _inspect_memories(
 
 
 def upstream_context(data: dict[str, Any]) -> tuple[str, str]:
-    """预览和导入只使用天依的摘要，缺失或为空时也不借用其他角色的上下文。"""
+    """预览和导入只使用天依的摘要，缺失或为空白时也不借用其他角色的上下文。"""
     contexts = data.get("contexts") or []
     summary = next((row["context_summary"] for row in contexts if row["character_id"] == "luotianyi"), "")
-    return str((data.get("profile") or {}).get("description") or ""), summary
+    return str((data.get("profile") or {}).get("description") or ""), summary if summary.strip() else ""
 
 
 def inspect_upstream_v2(path: Path) -> dict[str, Any]:
