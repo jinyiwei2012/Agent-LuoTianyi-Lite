@@ -130,7 +130,10 @@ class MediaStore:
             width, height = image.size
             if fmt not in IMAGE_FORMATS:
                 with io.BytesIO() as buffer:
-                    image.save(buffer, format="PNG")
+                    try:
+                        image.save(buffer, format="PNG")
+                    except (OSError, ValueError) as exc:
+                        raise MediaError("无法将图片转换为 PNG，请改用其他图片格式") from exc
                     data = buffer.getvalue()
         mime, ext = IMAGE_FORMATS.get(fmt, ("image/png", "png"))
         subdir = "avatars" if kind == "avatar" else None

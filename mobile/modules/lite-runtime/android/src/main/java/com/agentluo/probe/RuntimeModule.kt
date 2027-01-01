@@ -13,6 +13,8 @@ import com.chaquo.python.android.AndroidPlatform
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.Executors
 
 class Completion(private val promise: Promise) {
@@ -23,6 +25,8 @@ class Completion(private val promise: Promise) {
 internal object Engine {
     private val dispatch = Executors.newSingleThreadExecutor()
     private var host: PyObject? = null
+    private val nextClientEpoch = AtomicLong(0)
+    fun allocateClientEpoch(): String = "${nextClientEpoch.incrementAndGet()}:${UUID.randomUUID()}"
     @Volatile private var device: Device? = null
     @Synchronized fun bind(context: Context): Device {
         return device ?: Device(context.applicationContext).also { device = it }
@@ -96,8 +100,11 @@ class RuntimeModule : Module() {
         }
         Function("theme") { device.theme() }
         Function("setTheme") { dark: Boolean -> device.setTheme(dark) }
-        AsyncFunction("attach") { promise: Promise ->
-            Engine.submit(context, "attach", "", promise)
+        // Called synchronously once by each JS module evaluation. The process-wide
+        // sequence orders old and new JS contexts even when attach calls are delayed.
+        Function("newClientEpoch") { Engine.allocateClientEpoch() }
+        AsyncFunction("attach") { clientEpoch: String, promise: Promise ->
+            Engine.submit(context, "attach", clientEpoch, promise)
         }
         AsyncFunction("invoke") { json: String, promise: Promise -> Engine.submit(context, "invoke", json, promise) }
         AsyncFunction("configure") { json: String, promise: Promise -> Engine.submit(context, "configure", json, promise) }

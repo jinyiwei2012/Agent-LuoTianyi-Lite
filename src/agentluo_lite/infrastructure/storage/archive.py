@@ -38,6 +38,7 @@ from agentluo_lite.infrastructure.storage.archive_support import (
     _SHA_RE,
     _read_json,
     _safe_name,
+    _member_blocks,
     _scan_members,
 )
 from agentluo_lite.infrastructure.storage.chat_db import ChatDB, SCHEMA_VERSION as CHAT_SCHEMA_VERSION
@@ -381,18 +382,11 @@ def _validate_lite_members(members: dict[str, Path], manifest: dict[str, Any]) -
 
 def _stage_lite_backup(path: Path, directory: Path) -> tuple[dict[str, Any], dict[str, Path]]:
     """按块解到专用临时目录。校验完毕前不把归档给出的名字当成本机路径。"""
-    def stage(handle: BinaryIO, size: int) -> Path:
+    def stage(_name: str, handle: BinaryIO, size: int) -> Path:
         try:
             with tempfile.NamedTemporaryFile(dir=directory, delete=False) as dest:
-                remaining = size
-                while remaining:
-                    block = handle.read(min(remaining, _BLOCK_SIZE))
-                    if not block:
-                        raise ArchiveError("归档内文件长度不符")
+                for block in _member_blocks(handle, size):
                     dest.write(block)
-                    remaining -= len(block)
-                if handle.read(1):
-                    raise ArchiveError("归档文件在读取期间发生变化")
         except OSError as exc:
             raise ArchiveError("无法读取或暂存备份文件，请检查读取权限与剩余磁盘空间") from exc
         return Path(dest.name)

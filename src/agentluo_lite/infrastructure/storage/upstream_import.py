@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+import tempfile
+from pathlib import Path
+from typing import Any, BinaryIO
 
 from agentluo_lite.infrastructure.platform.paths import ProfilePaths, write_json_atomic
 from agentluo_lite.infrastructure.storage.archive_support import (
     ArchiveError,
     _guess_ext,
+    _hash_member,
     _load_meta,
     _normalize_ts,
     _parse_materials,
+    _scan_members,
     import_preferences,
 )
 from agentluo_lite.infrastructure.storage.chat_db import ChatDB
@@ -42,7 +46,32 @@ def _build_import_settings(data: dict[str, Any], base_settings: dict[str, Any]) 
     return settings
 
 
-def _import_media(data: dict[str, Any], members: dict[str, bytes], profile: ProfilePaths, chat: ChatDB) -> dict[str, str]:
+def _stage_media(archive: dict[str, Any], directory: Path) -> dict[str, Path]:
+    """边复制边复核，所有摘要一致后才把暂存文件移入候选档案。"""
+    files: dict[str, Path] = {}
+    expected = archive["digests"]
+
+    def copy(name: str, handle: BinaryIO, size: int) -> str:
+        if name not in expected:
+            raise ArchiveError("归档内容在校验后发生变化，请重新预览")
+        if name in {"data.json", "manifest.json"}:
+            return _hash_member(handle, size)
+        path = directory / str(len(files))
+        try:
+            with path.open("xb") as target:
+                checksum = _hash_member(handle, size, target)
+        except OSError as exc:
+            raise ArchiveError("无法暂存媒体，请检查读取权限与剩余磁盘空间") from exc
+        files[name] = path
+        return checksum
+
+    digests, _ = _scan_members(archive["path"], upstream=True, read=copy)
+    if digests != expected:
+        raise ArchiveError("归档内容在校验后发生变化，请重新预览")
+    return files
+
+
+def _import_media(data: dict[str, Any], members: dict[str, Path], profile: ProfilePaths, chat: ChatDB) -> dict[str, str]:
     # ---------- 媒体原件（保持原字节；缺失媒体保留占位） ----------
     media_id_map: dict[str, str] = {}
     for row in data.get("media") or []:
@@ -58,17 +87,20 @@ def _import_media(data: dict[str, Any], members: dict[str, bytes], profile: Prof
                 },
             )
             continue
-        blob = members[row["path"]]
+        source = members[row["path"]]
         ext = _guess_ext(row["mime_type"], "bin")
         rel_path = f"media/{mid}/content.{ext}"
         folder = profile.directory / "media" / mid
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / f"content.{ext}").write_bytes(blob)
+        target = folder / f"content.{ext}"
+        if target.exists():
+            raise ArchiveError("媒体文件路径重复")
+        source.replace(target)
         chat.insert(
             "media",
             {
                 "id": mid, "kind": row["kind"], "mime_type": row["mime_type"], "rel_path": rel_path,
-                "sha256": row["sha256"], "size_bytes": len(blob), "width": None, "height": None,
+                "sha256": row["sha256"], "size_bytes": target.stat().st_size, "width": None, "height": None,
                 "duration_ms": row.get("duration_ms"), "original_name": None, "status": "available",
                 "created_at": now_iso(),
             },
@@ -354,7 +386,6 @@ def _import_memories(data: dict[str, Any], memory_db: MemoryDB) -> int:
 def import_upstream_into_profile(archive: dict[str, Any], profile: ProfilePaths, *, base_settings: dict[str, Any]) -> dict[str, Any]:
     """把已校验的原项目 v2 归档写入一个新的空档案目录；不调用任何模型。"""
     data = archive["data"]
-    members: dict[str, bytes] = archive["members"]
     _validate_import_calls_data(data)
     chat: ChatDB | None = None
     memory_db: MemoryDB | None = None
@@ -363,7 +394,8 @@ def import_upstream_into_profile(archive: dict[str, Any], profile: ProfilePaths,
         memory_db = MemoryDB(profile.memory_db)
         settings = _build_import_settings(data, base_settings)
         with chat.transaction():
-            media_id_map = _import_media(data, members, profile, chat)
+            with tempfile.TemporaryDirectory(dir=profile.directory) as staging:
+                media_id_map = _import_media(data, _stage_media(archive, Path(staging)), profile, chat)
             _import_messages(data, chat, media_id_map)
             _import_context(data, chat)
             _import_dynamics(data, chat)

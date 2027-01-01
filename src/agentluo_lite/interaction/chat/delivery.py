@@ -96,19 +96,20 @@ class SegmentDelivery:
         if rt.cancelled or self.exiting():
             return
         timing = TtsTiming(segment=rt.segment_index + 1)
-        allowed = not self._sound_suppressed(rt) and self.config.auto_read() and self.config.tts_consent()
-        endpoint = self.config.endpoint("tts") if allowed else None
-        sound = build_sound_content(draft.sound_content) if endpoint and endpoint.ready else ""
-        if not sound.strip() or endpoint is None:
+        endpoint = rt.tts_endpoint
+        if endpoint is None or not endpoint.ready or self._sound_suppressed(rt) or not self.config.read_allowed(endpoint):
             await self._present_say(rt, draft)
             return
-        with self.client.automatic_read():
-            if endpoint.model == FLASH_MODEL:
-                await self._deliver_flash(rt, draft, sound, endpoint, timing)
-                return
-            row = await self._present_say(rt, draft)
-            if row and not self._sound_suppressed(rt):
-                await self._speak_file(rt, row, sound, draft.tone, endpoint, timing)
+        sound = build_sound_content(draft.sound_content)
+        if not sound.strip():
+            await self._present_say(rt, draft)
+            return
+        if endpoint.model == FLASH_MODEL:
+            await self._deliver_flash(rt, draft, sound, endpoint, timing)
+            return
+        row = await self._present_say(rt, draft)
+        if row and not self._sound_suppressed(rt):
+            await self._speak_file(rt, row, sound, draft.tone, endpoint, timing)
 
     async def _deliver_flash(
         self, rt: ActiveRound, draft: ReplyDraft, text: str, endpoint: Endpoint, timing: TtsTiming,
@@ -141,6 +142,12 @@ class SegmentDelivery:
             except asyncio.CancelledError:
                 if not rt.sound_stopped:
                     raise
+            except OSError as exc:
+                # 首块已经交付。缓存写入失败只结算一次播放错误，不再报告合成失败。
+                log.info("流式朗读缓存写入失败：%s", type(exc).__name__)
+                await self.events.emit(
+                    "playback.error", message_id=row["id"], error="无法写入朗读缓存，请检查磁盘空间和目录权限",
+                )
             except Exception as exc:
                 await self._tts_error(rt, row["id"], exc)
             finally:
@@ -210,9 +217,6 @@ class SegmentDelivery:
             if stream is not None:
                 await stream(play_id)
             status = await rt.wait_play(play_id)
-        except OSError:
-            await self.events.emit("playback.error", message_id=message_id, error=error_text)
-            raise
         finally:
             if rt.current_play_id == play_id:
                 rt.current_play_id = None

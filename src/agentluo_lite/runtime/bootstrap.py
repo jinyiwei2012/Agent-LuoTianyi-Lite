@@ -7,11 +7,12 @@ from agentluo_lite.character.life.diary import DiaryService
 from agentluo_lite.character.memory.maintenance import MaintenanceService
 from agentluo_lite.character.memory.service import MemoryService
 from agentluo_lite.character.skills.singing import SingingService
+from agentluo_lite.infrastructure.lifecycle import CoreError
 from agentluo_lite.infrastructure.models.client import ModelClient
 from agentluo_lite.infrastructure.models.flash import FlashVoice
 from agentluo_lite.infrastructure.models.config import ModelConfigService, SettingsStore
 from agentluo_lite.infrastructure.platform.paths import ProfilePaths, write_json_atomic
-from agentluo_lite.infrastructure.storage.settings_schema import portable_settings
+from agentluo_lite.infrastructure.storage.settings_schema import portable_settings, reference_audio_stems, validate_settings
 from agentluo_lite.infrastructure.storage.chat_db import ChatDB
 from agentluo_lite.infrastructure.storage.media import MediaStore
 from agentluo_lite.infrastructure.storage.memory_db import MemoryDB
@@ -30,10 +31,17 @@ def _migrate_restored_credentials(profile: ProfilePaths, chat: ChatDB) -> None:
     if chat.get_meta("credential_scope") in {"profile", "migrated"}:
         return
     try:
-        settings = json.loads(profile.settings_file.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        settings = {}
-    write_json_atomic(profile.settings_file, portable_settings(settings))
+        try:
+            settings = json.loads(profile.settings_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            settings = {}
+        # 无法读取或撤权时不能用默认设置覆盖原件，也不能提前标记迁移完成。
+        validate_settings(settings, reference_stems=reference_audio_stems(profile.settings_file))
+        write_json_atomic(profile.settings_file, portable_settings(settings))
+    except OSError as exc:
+        raise CoreError("旧恢复档授权迁移失败，请检查 settings.json 的读写权限和剩余磁盘空间后重试") from exc
+    except (ValueError, OverflowError, RecursionError) as exc:
+        raise CoreError("旧恢复档的设置已损坏，请修复 settings.json 或从备份还原该文件后重试") from exc
     chat.set_meta("credential_scope", "migrated")
 
 

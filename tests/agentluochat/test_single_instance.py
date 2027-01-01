@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import subprocess
 import sys
@@ -622,6 +623,111 @@ def test_real_win32_property_enum_routes_exact_root_not_title(tmp_path: Path) ->
         api.remove_property(int(hwnd_b), ident_b.window_property)
         user32.DestroyWindow(hwnd_a)
         user32.DestroyWindow(hwnd_b)
+
+
+@pytest.mark.parametrize(
+    "exposed, window_pixels, frame_pixels, failure",
+    [
+        (False, [0, 0, 0], [221, 224, 224], "window_not_exposed"),
+        (False, [221, 224, 224], [221, 224, 224], "window_not_exposed"),
+        (True, [221, 30, 224], [221, 224, 224], "background_dark"),
+        (True, [0, 0, 0], [0, 0, 0], "background_dark"),
+        (True, [221, 31, 224], [221, 224, 224], None),
+        (True, [221, 224, 224], None, None),
+        (True, None, [221, 224, 224], "screenshot_empty"),
+    ],
+)
+def test_smoke_report_distinguishes_window_capture_from_live2d_rendering(
+    tmp_path, monkeypatch, exposed, window_pixels, frame_pixels, failure
+):
+    """发布验收看已暴露的整窗截图，单独读取 OpenGL 不能替代或改变这张截图。"""
+    from PySide6.QtCore import QRect, QTimer
+    from PySide6.QtGui import QColor, QImage
+
+    # 模拟带偏移的舞台和 150% 缩放，只有指定三个采样点非黑。
+    def image(width, height, left, top, pixels):
+        result = QImage(width, height, QImage.Format.Format_RGB32)
+        result.fill(0)
+        for dx, v in zip([15, 60, 105], pixels):
+            result.setPixelColor(left + dx, top + 15, QColor(v, v, v))
+        return result
+
+    screenshot = QImage() if window_pixels is None else image(360, 210, 30, 15, window_pixels)
+    shot = SimpleNamespace(
+        isNull=screenshot.isNull, save=screenshot.save, toImage=lambda: screenshot, devicePixelRatio=lambda: 1.5,
+    )
+
+    def framebuffer():
+        if frame_pixels is None:
+            raise RuntimeError("OpenGL readback failed")
+        return image(150, 150, 0, 0, frame_pixels)
+
+    live = SimpleNamespace(ready=True, error="", expression_ids=lambda: [], grabFramebuffer=framebuffer)
+    quit_requests = []
+    window = SimpleNamespace(
+        ready=True, events_count=0, tray=None, models={}, boot={}, width=lambda: 240, height=lambda: 140,
+        stage=SimpleNamespace(live=live, geometry=lambda: QRect(20, 10, 100, 100)),
+        screen=lambda: SimpleNamespace(grabWindow=lambda _wid: shot), winId=lambda: 1,
+        isVisible=lambda: True, windowHandle=lambda: SimpleNamespace(isExposed=lambda: exposed),
+        request_quit=lambda: quit_requests.append(True),
+    )
+    engine = SimpleNamespace(
+        ready=SimpleNamespace(connect=lambda cb: cb({})), failed=SimpleNamespace(connect=lambda cb: None)
+    )
+    monkeypatch.setattr(QTimer, "singleShot", lambda delay, cb: cb() if delay == 2500 else None)
+    report = tmp_path / "report.json"
+    args = cli.parse_args(["--smoke", "--smoke-out", str(report)])
+    cli._install_smoke_hooks(None, window, engine, args, None, tmp_path, True)
+    result = json.loads(report.read_text(encoding="utf-8"))
+    assert quit_requests == [True]
+    assert result["ok"] is (failure is None)
+    assert result["screenshot_ok"] is (window_pixels is not None)
+    if window_pixels is not None:
+        assert QImage(result["screenshot"]) == screenshot
+    assert result["background_visible"] is bool(window_pixels and min(window_pixels) > 30)
+    assert result["window_visible"] is True
+    assert result["window_exposed"] is exposed
+    assert result["window_background_samples"] == (window_pixels or [])
+    if failure:
+        assert failure in result["smoke_failures"]
+    else:
+        assert result["smoke_failures"] == []
+    assert result["framebuffer_background_samples"] == (frame_pixels or [])
+    if frame_pixels is None:
+        assert result["framebuffer_background_visible"] is None
+        assert result["framebuffer_error"]
+    else:
+        assert result["framebuffer_size"] == [150, 150]
+        assert result["framebuffer_background_visible"] is (min(frame_pixels) > 30)
+        assert not result["framebuffer_error"]
+
+
+def test_smoke_report_does_not_mistake_a_bright_fallback_for_a_working_model(tmp_path):
+    from PySide6.QtGui import QImage
+
+    fallback = QImage(80, 60, QImage.Format.Format_RGB32)
+    fallback.fill(0xFFFFFF)
+    shot = SimpleNamespace(
+        isNull=fallback.isNull, save=fallback.save, toImage=lambda: fallback, devicePixelRatio=lambda: 1,
+    )
+    live = SimpleNamespace(ready=False, error="model load failed", expression_ids=lambda: [])
+    window = SimpleNamespace(
+        ready=True, events_count=0, tray=None, models={}, boot={}, width=fallback.width, height=fallback.height,
+        stage=SimpleNamespace(live=live, geometry=fallback.rect),
+        screen=lambda: SimpleNamespace(grabWindow=lambda _wid: shot), winId=lambda: 1,
+        isVisible=lambda: True, windowHandle=lambda: SimpleNamespace(isExposed=lambda: True),
+    )
+    report = cli._capture_smoke_report(window, tmp_path, True, tmp_path / "shot.png")
+    assert report["ok"] is False and report["background_visible"] is True
+    assert report["smoke_failures"] == ["live2d_ready_failed"]
+    assert report["framebuffer_background_visible"] is None
+    assert report["framebuffer_error"] == "live2d_not_ready"
+
+    # 无法保存截图时仍记录采样值和具体失败原因，不能将其误报为黑底。
+    report = cli._capture_smoke_report(window, tmp_path, True, tmp_path / "missing" / "shot.png")
+    assert report["ok"] is False and report["screenshot_ok"] is False
+    assert report["window_background_samples"] == [255, 255, 255]
+    assert set(report["smoke_failures"]) == {"screenshot_save_failed", "live2d_ready_failed"}
 
 
 def test_smoke_report_paths_payload_fields_and_shutdown_sequence_are_preserved(tmp_path: Path) -> None:

@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import json
 import logging
+import re
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -19,6 +20,8 @@ from agentluo_lite.runtime.commands import COMMANDS, Command
 from agentluo_lite.runtime.core import Core
 
 log = logging.getLogger(__name__)
+_UI_ID = re.compile(r"ui-([1-9][0-9]{0,18})")
+_LEGACY_ID_LIMIT = 1024
 
 
 class EngineThread(QThread):
@@ -45,7 +48,8 @@ class EngineThread(QThread):
         self._operation_profile: str | None = None
         self._pending: dict[str, tuple[bytes, asyncio.Future]] = {}
         self._completed: OrderedDict[str, tuple[bytes, dict]] = OrderedDict()
-        self._retired: set[str] = set()
+        self._last_ui_sequence = 0
+        self._legacy_ids: set[bytes] = set()
 
     @property
     def shutdown_requested(self) -> bool:
@@ -207,8 +211,9 @@ class EngineThread(QThread):
                 self._operation_profile = version
                 self._pending.clear()
                 self._completed.clear()
-                self._retired.clear()
-            if not op_id or op_id in self._retired:
+                self._last_ui_sequence = 0
+                self._legacy_ids.clear()
+            if not isinstance(op_id, str) or not op_id:
                 self.result.emit({**request, "ok": False, "error": "操作编号无效或已过期", "error_type": "Expired"})
                 return
             # 仅保留摘要，避免把密钥和请求正文留在去重记录中。
@@ -220,6 +225,34 @@ class EngineThread(QThread):
                     self.result.emit({**request, "ok": False, "error": "同一操作编号的参数不一致", "error_type": "Conflict"})
                 else:
                     self.result.emit(await asyncio.shield(result) if isinstance(result, asyncio.Future) else result)
+                return
+            # 主窗口顺序投递 ui-N，但耗时命令可以乱序完成。先查在途和回执，再判断过期。
+            match = _UI_ID.fullmatch(op_id)
+            if match:
+                sequence = int(match[1])
+                expired = sequence <= self._last_ui_sequence
+                if not expired:
+                    self._last_ui_sequence = sequence
+            elif op_id.startswith("ui-"):
+                # 畸形 ui- 编号不是规范序号，也不能占用旧式编号兼容配额。
+                self.result.emit({
+                    **request, "ok": False, "error": "操作编号格式无效，请使用递增的 ui-N 编号",
+                    "error_type": "InvalidId",
+                })
+                return
+            else:
+                # 兼容旧调用方的任意字符串。达到上限后不能丢弃旧编号，否则可能重复执行。
+                key = hashlib.sha256(op_id.encode()).digest()
+                expired = key in self._legacy_ids
+                if not expired and len(self._legacy_ids) >= _LEGACY_ID_LIMIT:
+                    self.result.emit({
+                        **request, "ok": False, "error": "旧式操作编号已用完，请使用递增的 ui-N 编号",
+                        "error_type": "InvalidId",
+                    })
+                    return
+                self._legacy_ids.add(key)
+            if expired:
+                self.result.emit({**request, "ok": False, "error": "操作编号无效或已过期", "error_type": "Expired"})
                 return
             future = loop.create_future()
             self._pending[op_id] = digest, future
@@ -240,7 +273,7 @@ class EngineThread(QThread):
                 self._pending.pop(op_id, None)
                 self._completed[op_id] = digest, response
                 if len(self._completed) > 96:
-                    self._retired.add(self._completed.popitem(last=False)[0])
+                    self._completed.popitem(last=False)
             self.result.emit(response)
 
         operation = call()

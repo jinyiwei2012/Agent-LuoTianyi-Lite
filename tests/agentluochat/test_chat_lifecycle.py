@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,88 @@ from PIL import Image
 
 import agentluo_lite.interaction.chat.timing as chat_module
 from tests.agentluochat.conftest import AutoPlayback, configure_one_key, make_core, wait_until, wav_bytes
+
+
+async def test_abrupt_exit_only_marks_pending_input_as_interrupted(paths, backend):
+    # 第一轮已有正式答复，仍在播放。第二条已接纳但尚未分配轮次，直接终止进程。
+    script = """
+import asyncio
+import os
+import sys
+from tests.agentluochat.conftest import AutoPlayback, FakeBackend, InstallPaths, configure_one_key, make_core, wait_until
+from agentluo_lite.interaction.chat import timing
+
+async def run():
+    timing.WAIT_AFTER_INPUT = 0.02
+    core = make_core(InstallPaths(sys.argv[1]), FakeBackend())
+    await configure_one_key(core)
+    await core.set_tts_consent(True)
+    playback = AutoPlayback(core, status=None)
+    await core.start()
+    await core.send_text("第一条")
+    await wait_until(lambda: playback.plays)
+    await core.send_text("第二条")
+    os._exit(0)
+
+asyncio.run(run())
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, str(paths.root)], check=True, timeout=30, cwd=Path(__file__).resolve().parents[2],
+    )
+    core = make_core(paths, backend)
+    try:
+        await core.start()
+        history = (await core.bootstrap())["history"]["messages"]
+        assert [m["role"] for m in history] == ["user", "assistant", "user"]
+        assert [m["content"] for m in history if m["role"] == "user"] == ["第一条", "第二条"]
+        assert not history[0]["meta"].get("unanswered") and not history[0]["meta"].get("interrupted")
+        assert history[-1]["meta"]["unanswered"] and history[-1]["meta"]["interrupted"]
+        assert not core.chat.has_unfinished_work()
+        assert not backend.requests
+    finally:
+        await core.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_recovery_parses_compact_meta_json_once(paths, backend):
+    core = make_core(paths, backend)
+    try:
+        await configure_one_key(core)
+        core.chat_db.add_message(
+            id="compact-text", role="user", kind="text", content="紧凑元数据的消息",
+            model_content="紧凑元数据的消息", status="displayed",
+            meta_json='{"awaiting_reply":true}',
+        )
+        core.chat_db.add_message(
+            id="compact-image", role="user", kind="image", content="[图片]", status="displayed",
+            meta_json='{"image_status":"pending","awaiting_reply":true}',
+        )
+        core.chat_db.add_message(
+            id="compact-false", role="user", kind="text", content="已经处理过的消息",
+            model_content="已经处理过的消息", status="displayed",
+            meta_json='{"awaiting_reply":false}',
+        )
+        await core.start()
+        text = json.loads(core.chat_db.get_message("compact-text")["meta_json"])
+        assert "awaiting_reply" not in text
+        assert text["unanswered"] is True and text["interrupted"] is True
+        image = json.loads(core.chat_db.get_message("compact-image")["meta_json"])
+        assert "awaiting_reply" not in image and image["image_status"] == "failed"
+        assert image["unanswered"] is True and image["interrupted"] is True
+        assert core.chat_db.get_message("compact-false")["meta_json"] == '{"awaiting_reply":false}'
+        snapshot = {
+            message_id: core.chat_db.get_message(message_id)["meta_json"]
+            for message_id in ("compact-text", "compact-image", "compact-false")
+        }
+        await core.shutdown()
+        core = make_core(paths, backend)
+        await core.start()
+        assert {
+            message_id: core.chat_db.get_message(message_id)["meta_json"]
+            for message_id in ("compact-text", "compact-image", "compact-false")
+        } == snapshot
+    finally:
+        await core.shutdown()
 
 
 def _write_song_pack(resources: Path) -> None:

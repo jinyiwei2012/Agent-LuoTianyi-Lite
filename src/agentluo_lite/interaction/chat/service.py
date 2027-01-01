@@ -308,8 +308,9 @@ class ChatService:
     # ------------------------------------------------------------------ 对外命令
     def _recover_interrupted(self) -> None:
         # 兼容旧版桌面端没有 awaiting_reply 的未完成图片。启动不重发识图请求。
+        # 只按字段名筛选候选，具体状态交给 row_meta 解析，避免依赖 JSON 的空格格式。
         rows = self.db.query("""SELECT m.* FROM messages m WHERE m.role='user'
-            AND m.read_only=0 AND m.history_only=0 AND (m.meta_json LIKE '%"awaiting_reply": true%'
+            AND m.read_only=0 AND m.history_only=0 AND (m.meta_json LIKE '%"awaiting_reply"%'
             OR (m.kind='image' AND m.meta_json LIKE '%"pending"%'))""")
         live = {item["id"] for item in self._pending}
         for row in rows:
@@ -342,7 +343,7 @@ class ChatService:
             row = self.db.add_message(
                 id=message_id, role="user", kind="text", content=content, model_content=content,
                 status="displayed", created_at=ts,
-                meta_json=json.dumps({"awaiting_reply": True}) if self._begin_round else "{}",
+                meta_json=json.dumps({"awaiting_reply": True}),
             )
             await self._accept_input(row)
             return {"message_id": message_id, "seq": row["seq"]}
@@ -383,7 +384,7 @@ class ChatService:
                 row = self.db.add_message(
                     id=message_id, role="user", kind="image", content="[图片]", model_content="",
                     media_id=record_id, status="displayed", created_at=ts,
-                    meta_json=json.dumps({"image_status": "pending", **({"awaiting_reply": True} if self._begin_round else {})}),
+                    meta_json=json.dumps({"image_status": "pending", "awaiting_reply": True}),
                 )
                 accepted = True
                 await self._accept_input(row, image_endpoint=endpoint)
@@ -529,8 +530,11 @@ class ChatService:
             return ""
         for fmt in ("wav", "mp3", "pcm"):
             path = self.tts_cache_dir / f"{message_id}.{fmt}"
-            if path.is_file() and path.stat().st_size:
-                return str(path)
+            try:
+                if path.is_file() and path.stat().st_size:
+                    return str(path)
+            except FileNotFoundError:
+                continue  # 清理线程在两次查询之间删除了文件。
         return ""
 
     def message_view(self, row: dict[str, Any]) -> dict[str, Any]:
@@ -674,7 +678,9 @@ class ChatService:
             for item in inputs:
                 self.db.update_message(item["id"], round_id=round_id)
                 item["round_id"] = round_id
-        rt = ActiveRound(round_id=round_id, inputs=inputs, proactive=proactive)
+        rt = ActiveRound(
+            round_id=round_id, inputs=inputs, proactive=proactive, tts_endpoint=self.config.automatic_read_endpoint(),
+        )
         self._current = rt
         self._emit_nowait("chat.state", state="thinking", round_id=round_id)
         rt.generation_task = asyncio.create_task(self._generate_round(rt), name=f"chat-gen-{round_id[:8]}")
@@ -796,16 +802,16 @@ class ChatService:
             else:
                 status = "completed"
             self.db.finalize_round(rt.round_id, status)
-            if self._begin_round:
-                for row in user_rows:
-                    self._set_message_flags(row["id"], awaiting_reply=False)
             if rt.generation_error and not char_rows:
                 for r in user_rows:
                     self._mark_unanswered(r["id"])
                 if not rt.proactive:
                     await self._emit("chat.error", round_id=rt.round_id, error=rt.generation_error or "生成失败")
-            elif rt.generation_error:
-                await self._emit("chat.error", round_id=rt.round_id, error=rt.generation_error or "生成中断", partial=True)
+            else:
+                for row in user_rows:
+                    self._set_message_flags(row["id"], awaiting_reply=False)
+                if rt.generation_error:
+                    await self._emit("chat.error", round_id=rt.round_id, error=rt.generation_error or "生成中断", partial=True)
             # 本地记忆正本写入（不调用远端向量）
             if user_rows or char_rows:
                 try:

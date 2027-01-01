@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -209,6 +210,8 @@ async def test_same_touch_uses_full_voice_catalog_with_matching_expression_witho
 
 @pytest.mark.asyncio
 async def test_proactive_single_opportunity_half_life_and_switch(paths, backend, monkeypatch) -> None:
+    now = datetime.fromisoformat("2027-01-01T23:59:00+08:00")
+    monkeypatch.setattr("agentluo_lite.character.cognition.generation.beijing_now", lambda: now)
     monkeypatch.setattr(chat_module, "WAIT_AFTER_INPUT", 0.03)
     monkeypatch.setattr(chat_module, "PROACTIVE_IDLE", 0.05)
     monkeypatch.setattr(chat_module, "PROACTIVE_HALF_LIFE", 0.05)
@@ -223,8 +226,10 @@ async def test_proactive_single_opportunity_half_life_and_switch(paths, backend,
         await wait_until(lambda: len(core.chat_db.query("SELECT * FROM messages WHERE role='assistant'")) == 2, timeout=6)
         proactive_events = [r for r in backend.requests if r["url"].endswith("/chat/completions") and r["body"].get("stream")]
         assert len(proactive_events) == 2
+        assert "元旦" not in json.dumps(proactive_events[0]["body"]["messages"], ensure_ascii=False)
         prompt = json.dumps(proactive_events[1]["body"]["messages"], ensure_ascii=False)
         assert "主动" in prompt or "沉默" in prompt
+        assert "2027-01-01 23:59" in prompt and "元旦" in prompt
         # 一次主动发言后机会已用完：即使再等待多个半衰期也不会二次主动
         await asyncio.sleep(0.45)
         assert len(core.chat_db.query("SELECT * FROM messages WHERE role='assistant'")) == 2
@@ -242,9 +247,14 @@ async def test_proactive_single_opportunity_half_life_and_switch(paths, backend,
         assert len(core.chat_db.query("SELECT * FROM messages WHERE role='assistant'")) == 3
         assert core.chat._proactive_opportunity is False
         # 新输入再次恢复一次机会
+        now = datetime.fromisoformat("2027-01-02T00:00:00+08:00")
         backend.chat_responses.append("[欣喜]第三轮普通回复已经足够长了。")
         backend.chat_responses.append("[喜欢]今天也要开开心心的呀～")
         await core.send_text("最后一句")
         await wait_until(lambda: len(core.chat_db.query("SELECT * FROM messages WHERE role='assistant'")) == 5, timeout=6)
+        chats = [r for r in backend.requests if r["body"].get("stream")]
+        assert len(chats) == len(backend.requests) == 5
+        after_midnight = json.dumps(chats[-1]["body"]["messages"], ensure_ascii=False)
+        assert "2027-01-02 00:00" in after_midnight and "元旦" not in after_midnight
     finally:
         await core.shutdown()

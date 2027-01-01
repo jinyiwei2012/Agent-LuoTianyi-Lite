@@ -33,8 +33,11 @@ export default function Transfer({dark,snapshot,notify,refresh,close,initial}){
   });
   function open(kind){
     return run(async()=>{
-      const file=await native.pick('archive','');
-      if(file)setPreview(await invoke('preview_archive',{kind,file}));
+      const selected=await native.pick('archive','');
+      if(!selected)return;
+      const file=typeof selected==='string'?selected:selected.file;
+      const result=await invoke('preview_archive',{kind,file});
+      setPreview({...result,displayName:selected.displayName});
     });
   }
   useEffect(()=>{if(initial)open(initial);},[]);
@@ -69,6 +72,7 @@ export default function Transfer({dark,snapshot,notify,refresh,close,initial}){
     </View>
     <ScrollView contentContainerStyle={{padding:20,gap:14,paddingBottom:60}}>
       {preview?<>{line(preview.kind==='lite'?'Lite 整档恢复':'双端完整个人备份',true)}
+        {line('来源文件 '+(preview.displayName||'未提供文件名'))}
         {line(Object.entries(preview.counts).map(([k,v])=>(labels[k]||k)+' '+v).join('　'))}
         {line('缺失媒体 '+preview.media_missing+' 项')}
         {!!preview.exported_at && line('导出时间 '+preview.exported_at)}

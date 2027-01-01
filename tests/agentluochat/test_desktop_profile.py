@@ -17,12 +17,13 @@ try:
 except Exception:  # pragma: no cover - PySide6 is a project dependency
     pass
 
-from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox  # noqa: E402
 
 import tests.agentluochat.test_desktop_ui as dui  # noqa: E402
 from agentluo_lite.desktop import main_window as main_window_module  # noqa: E402
 from agentluo_lite.desktop import settings_dialog as settings_module  # noqa: E402
 from agentluo_lite.desktop import widgets as widgets_module  # noqa: E402
+from agentluo_lite.desktop.archive_flow import ArchiveFlow  # noqa: E402
 from agentluo_lite.desktop.main_window import MainWindow  # noqa: E402
 from agentluo_lite.desktop.settings_dialog import SettingsDialog  # noqa: E402
 
@@ -170,6 +171,88 @@ def test_bootstrap_failure_disables_actions_and_retry_recovers_new_profile(windo
     assert send["expected_profile_version"] == "C"
 
 
+def _switch_to_b(engine: dui.FakeEngine) -> None:
+    engine.event_received.emit({"type": "profile.changed", "version": "B"})
+    engine.respond(engine.take("bootstrap"), value=dui.make_boot([], profile_version="B"))
+
+
+@pytest.mark.parametrize("entry", ["image", "cancel_image", "backup", "lite", "upstream"])
+def test_file_dialog_result_cannot_cross_profiles(window_factory, monkeypatch, entry) -> None:
+    boot = dui.make_boot([], profile_version="A")
+    boot["profile"]["import_available"] = True
+    window, engine = window_factory(boot)
+
+    def choose(*args, **kwargs):
+        _switch_to_b(engine)
+        if entry == "image":
+            return "A.png", ""
+        if entry == "cancel_image":
+            return "", ""
+        if entry == "backup":
+            return "A.zip", ""
+        return "A.zip"
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", choose)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", choose)
+    monkeypatch.setattr(ArchiveFlow, "_choose_archive", choose)
+    {
+        "image": window.choose_image, "cancel_image": window.choose_image,
+        "backup": window.create_backup_flow, "lite": window.restore_lite_flow,
+        "upstream": window.import_upstream_flow,
+    }[entry]()
+    assert window.applied_profile_version == "B"
+    calls = [(c["method"], c["args"], c["expected_profile_version"]) for c in engine.calls
+             if c["method"] in {"send_image", "input_state", "backup", "preview_archive"}]
+    assert calls == ([("input_state", ("picker_open",), "A")] if "image" in entry else [])
+
+
+@pytest.mark.parametrize("entry", ["image", "backup", "preview", "confirm", "commit_error", "commit_ok"])
+def test_late_file_results_are_ignored_except_successful_restore(window_factory, monkeypatch, entry) -> None:
+    window, engine = window_factory(dui.make_boot([], profile_version="A"))
+    notices = []
+
+    def notice(parent, title, *args):
+        notices.append(title)
+        if entry == "confirm":
+            _switch_to_b(engine)
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "warning", notice)
+    monkeypatch.setattr(QMessageBox, "information", notice)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: ("A.png", ""))
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: ("A", ""))
+    monkeypatch.setattr(ArchiveFlow, "_choose_archive", lambda *_: "A.zip")
+    preview = {"kind": "lite", "preview_id": "preview-A"}
+    if entry == "image":
+        window.choose_image()
+        pending = engine.take("send_image")
+        assert pending["args"] == ("A.png",)
+    elif entry == "backup":
+        window.create_backup_flow()
+        pending = engine.take("backup")
+        assert pending["args"] == ("A.zip",)
+    else:
+        window.restore_lite_flow()
+        pending = engine.take("preview_archive")
+        if entry != "preview":
+            engine.respond(pending, value=preview)
+            assert notices == ["确认整档恢复"]
+            if entry == "confirm":
+                assert not engine.pending("commit_archive")
+                return
+            pending = engine.take("commit_archive")
+            notices.clear()
+    assert pending["expected_profile_version"] == "A"
+    _switch_to_b(engine)
+    window.set_status("B 就绪")
+    engine.respond(pending, ok=entry in {"backup", "preview", "commit_ok"},
+                   value=preview if entry == "preview" else {"profile_version": "B"}, error="旧操作失败")
+    assert notices == (["恢复完成"] if entry == "commit_ok" else [])
+    if entry != "commit_ok":
+        assert window.status_label.text() == "B 就绪"
+        assert not engine.pending("commit_archive")
+
+
 @pytest.mark.parametrize("method", ["set_tts_consent", "verify_model", "clear_model_key", "clear_cache", "save_one_key"])
 @pytest.mark.parametrize("event_delivered", [True, False])
 def test_settings_confirmation_is_bound_to_original_profile(
@@ -207,6 +290,29 @@ def test_settings_confirmation_is_bound_to_original_profile(
         assert settings.tts_consent.isChecked()
     else:
         assert engine.take(method)["expected_profile_version"] == "A"
+
+
+def test_clear_cache_shows_rejection_reason_and_refreshes_size(window_factory, qt_app, monkeypatch) -> None:
+    window, engine = window_factory(dui.make_boot([], profile_version="A"))
+    settings = _open_settings(window, qt_app)
+    engine.calls.clear()
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[1:]))
+    settings._clear_cache()
+    engine.respond(engine.take("clear_cache"), ok=False, error="正在备份，请稍后再试")
+    assert warnings == [("清理朗读缓存失败", "正在备份，请稍后再试")]
+    assert "正在备份" in window.status_label.text()
+    engine.respond(engine.take("cache_size"), value=2048)
+    assert "2.0 KB" in settings.cache_label.text()
+    # 工作线程并发统计时，清理前的迟到回执不能覆盖清理后已展示的占用量。
+    settings.refresh_cache()
+    stale = engine.take("cache_size")
+    engine.event_received.emit({"type": "cache.cleared", "freed": 2048})
+    dui._pump(qt_app)
+    engine.respond(engine.take("cache_size", -1), value=0)
+    engine.respond(stale, value=2048)
+    assert "0.0 KB" in settings.cache_label.text()
 
 
 @pytest.mark.parametrize("ok", [True, False])
@@ -457,6 +563,10 @@ def test_moments_marks_only_the_painted_unread_batch(window_factory, qt_app) -> 
     assert dialog.inbox.isVisible()
     for text in ("来自旧帖的新回复", "一篇旧帖", "旧帖的评论", "新的私密日记"):
         assert text in dialog.inbox.toPlainText()
+    # 不同字体下第二条正文可能只露出顶端，滚动到最后一行才保证两条都显示过。
+    bar = dialog.inbox.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    dui._pump(qt_app)
     assert len(engine.pending("mark_read")) == 1
     mark = engine.take("mark_read")
     assert mark["expected_profile_version"] == "A"
@@ -465,9 +575,85 @@ def test_moments_marks_only_the_painted_unread_batch(window_factory, qt_app) -> 
     engine.respond(mark, value={"unread": 0})
     dui._pump(qt_app)
     assert window.moments_btn.accessibleName() == "动态"
+    assert not dialog.unread_label.isVisible()
     assert dialog.inbox.isVisible()
     assert not engine.pending("mark_read")
     assert not any(call["kwargs"].get("include_inbox") for call in engine.pending("moments_list"))
+
+
+def test_moments_unread_batch_keeps_visible_body_for_empty_or_blank_rows(window_factory, qt_app) -> None:
+    window, engine = window_factory(dui.make_boot([], profile_version="A"))
+    engine.calls.clear()
+    window.open_moments()
+    dialog = window.moments_dialog
+    entries = [
+        {"key": "comment:normal", "source_type": "comment",
+         "content": "正常回复\n第二行\n第三行\n第四行\n第五行"},
+        {"key": "post:blank-middle", "source_type": "post", "content": "  \t\n   "},
+        {"key": "comment:ref", "source_type": "comment", "content": "带引用的回复\n补充一行\n再一行",
+         "post_content": "原帖内容", "parent_content": "原评论"},
+        {"key": "post:empty-last", "source_type": "post", "content": ""},
+    ]
+    page = {
+        "posts": [{"id": "p", "content": "今天晴天", "created_at": "2026-12-21T10:00:00"}],
+        "unread": len(entries),
+        "inbox": entries,
+    }
+    engine.respond(engine.take("moments_list"), value=page)
+    dui._pump(qt_app)
+    text = dialog.inbox.toPlainText()
+    assert "正常回复" in text and "带引用的回复" in text
+    assert text.count("（无正文）") == 2
+    assert not engine.pending("mark_read")
+    bar = dialog.inbox.verticalScrollBar()
+    for offset in range(bar.maximum(), -1, -1):
+        bar.setValue(offset)
+        qt_app.processEvents()
+    dui._pump(qt_app)
+    assert len(engine.pending("mark_read")) == 1
+    mark = engine.take("mark_read")
+    assert mark["kwargs"] == {"seen_ids": [entry["key"] for entry in entries]}
+
+
+def test_moments_scroll_jump_and_post_paging_do_not_skip_unseen_replies(window_factory, qt_app) -> None:
+    window, engine = window_factory(dui.make_boot([], profile_version="A"))
+    engine.calls.clear()
+    window.open_moments()
+    dialog = window.moments_dialog
+    page = {
+        "posts": [{"id": str(i), "content": "旧帖", "created_at": "2026-12-21T10:00:00"} for i in range(10)],
+        "has_more": True,
+        "unread": 40,
+        "inbox": [
+            {"key": f"comment:{i}", "source_type": "comment", "content": f"回复 {i}\n第二行",
+             "post_content": "多行\r\n原帖"} for i in range(40)
+        ],
+    }
+    engine.respond(engine.take("moments_list"), value=page)
+    dui._pump(qt_app)
+    assert "40 条" in dialog.unread_label.text()
+    assert not engine.pending("mark_read")
+    bar = dialog.inbox.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    dui._pump(qt_app)
+    assert not engine.pending("mark_read")
+
+    # 翻的是普通动态页，不能使正在阅读的收件列表失效。
+    posts = dialog.post_list.verticalScrollBar()
+    posts.setValue(posts.maximum())
+    engine.respond(engine.take("moments_list"), value={"posts": [], "has_more": False})
+    for offset in range(bar.maximum(), -1, -1):
+        bar.setValue(offset)
+        qt_app.processEvents()
+    dui._pump(qt_app)
+    assert len(engine.pending("mark_read")) == 1
+    mark = engine.take("mark_read")
+    assert mark["kwargs"] == {"seen_ids": [entry["key"] for entry in page["inbox"]]}
+    # 确认时又收到新回应，旧批次与当前未读不再相符，更新两处计数并重新取列表。
+    engine.respond(mark, value={"unread": 41})
+    assert "41 条" in dialog.unread_label.text()
+    assert "41 条未读" in window.moments_btn.accessibleName()
+    assert engine.take("moments_list")["kwargs"] == {"include_inbox": True}
 
 
 def test_moments_publish_survives_query_reload_and_preserves_new_draft(window_factory, qt_app, monkeypatch) -> None:

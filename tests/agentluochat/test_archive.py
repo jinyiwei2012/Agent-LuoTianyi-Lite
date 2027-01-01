@@ -139,6 +139,28 @@ def package_v2(path: Path, payload: dict, files: dict[str, bytes], *, as_dir: bo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("summary", [None, "", "天依的摘要"])
+async def test_upstream_summary_never_uses_another_character(paths, backend, tmp_path, summary):
+    payload, files = make_v2_payload()
+    context = payload["contexts"][0]
+    payload["contexts"] = [dict(context, character_id="other", context_summary="别人的摘要")]
+    if summary is not None:
+        payload["contexts"].append(dict(context, context_summary=summary))
+    source = package_v2(tmp_path / "characters.zip", payload, files)
+    core = make_core(paths, backend)
+    try:
+        preview = await core.preview_archive("upstream", str(source))
+        assert any("天依的上下文摘要" in w for w in preview["warnings"]) == (not summary)
+        await core.commit_archive(preview["preview_id"])
+        assert core.chat_db.get_imported_context()["summary"] == (summary or "")
+        assert core.chat_db.get_context()["summary"] == (summary or "")
+        assert "别人的摘要" not in core.maintenance.render_history()
+        assert not backend.requests
+    finally:
+        await core.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_original_profile_and_summary_survive_maintenance_and_restore(paths, backend, tmp_path, monkeypatch):
     payload, files = make_v2_payload()
     profile = "".join(f"{i:02}" + "文" * 17 + "。" for i in range(10)) + "画像尾标" * 5

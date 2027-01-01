@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import aclosing, contextmanager
+from contextlib import aclosing
 from contextvars import ContextVar
 import io
 import ipaddress
@@ -11,7 +11,7 @@ import logging
 import socket
 from urllib.parse import urljoin
 from urllib.parse import urlparse
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any
 
 from websockets.exceptions import WebSocketException
@@ -105,7 +105,6 @@ class ModelClient:
         self.flash_voice = flash_voice
         self._admission = admission
         self._exiting = exiting
-        self._automatic_read = ContextVar("automatic_read", default=False)
         self._active_requests = 0
         self._closed = False
 
@@ -114,25 +113,13 @@ class ModelClient:
         if self._admission is not None:
             _operation_epoch.set(self._admission())
 
-    @contextmanager
-    def automatic_read(self) -> Iterator[None]:
-        """仅自动朗读及其子任务依赖自动开关，不影响并发的手动验证和注册。"""
-        token = self._automatic_read.set(True)
-        try:
-            yield
-        finally:
-            self._automatic_read.reset(token)
-
     def _admit(self, ep: Endpoint) -> None:
         # 退出排空期间客户端仍然打开，已获操作许可的任务也不能发起下一次请求。
         if self._closed or (self._exiting is not None and self._exiting()):
             raise AdmissionDenied("应用正在退出或档案已关闭，已停止发送")
         self.check_binding(ep)
-        if ep.purpose == "tts":
-            if not self.config.tts_consent():
-                raise ReadAloudDisabled("未授权朗读，已停止发送")
-            if self._automatic_read.get() and not self.config.auto_read():
-                raise ReadAloudDisabled("自动朗读已关闭，已停止发送")
+        if ep.purpose == "tts" and not self.config.read_allowed(ep):
+            raise ReadAloudDisabled("本次朗读授权已失效，已停止发送")
         if self._admission is None:
             return
         epoch = self._admission()
@@ -564,7 +551,7 @@ class ModelClient:
         if self._closed or ep.model != FLASH_MODEL or self.flash_voice is None:
             raise ModelError("Flash 朗读配置无效")
         if not self.config.settings.get("tts.enrollment", False) or not self.config.tts_consent():
-            error = ReadAloudDisabled if self._automatic_read.get() else ModelError
+            error = ReadAloudDisabled if ep.auto_read_epoch is not None else ModelError
             raise error("请先允许上传参考音频并注册百炼音色")
         try:
             self._admit(ep)

@@ -555,6 +555,9 @@ async def test_shutdown_cancel_waits_snapshot_worker_settlement(
 @pytest.mark.asyncio
 async def test_profile_switch_awaits_old_index_and_chat_shutdown(paths, backend, tmp_path) -> None:
     core = make_core(paths, backend)
+    # 启动或准备索引失败时也能清理，避免 finally 覆盖最初的异常。
+    embed_release = asyncio.Event()
+    shutdown_release = asyncio.Event()
     try:
         await configure_one_key(core)
         await core.memory.write_item(
@@ -565,7 +568,6 @@ async def test_profile_switch_awaits_old_index_and_chat_shutdown(paths, backend,
         preview = await core.preview_archive("lite", backup["path"])
         old_version = core.profile.version
         embed_started = asyncio.Event()
-        embed_release = asyncio.Event()
         original_embed = core.client.embed
 
         async def slow_embed(texts, *args, **kwargs):
@@ -579,7 +581,6 @@ async def test_profile_switch_awaits_old_index_and_chat_shutdown(paths, backend,
         await asyncio.wait_for(embed_started.wait(), timeout=3)
         old_task = core._index_task
         shutdown_started = asyncio.Event()
-        shutdown_release = asyncio.Event()
         old_chat = core.chat
         original_shutdown = old_chat.shutdown
 

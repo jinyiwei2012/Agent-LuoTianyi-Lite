@@ -1,4 +1,4 @@
-import React,{useCallback,useEffect,useRef,useState} from 'react';
+import React,{useCallback,useEffect,useReducer,useRef,useState} from 'react';
 import {ActivityIndicator, AppState, BackHandler, Image, Keyboard, KeyboardAvoidingView, Modal, PanResponder,
   Pressable, ScrollView, StatusBar, StyleSheet, Text, View, useWindowDimensions} from 'react-native';
 import {SafeAreaView,SafeAreaProvider} from 'react-native-safe-area-context';
@@ -7,15 +7,10 @@ import {light,night} from './settings/controls';
 import {attach,invoke,native,subscribe} from './runtime';
 import Transfer from './Transfer';
 import Chat from './chat/Chat';
+import {historyReducer,initialHistory} from './chat/history';
 import Stage from './Stage';
 import Settings from './settings/Settings';
 import Dynamics from './social/Dynamics';
-
-function merge(current,updates){
-  const byId=new Map(current.map(m=>[m.id,m]));
-  updates.forEach(m=>byId.set(m.id,m));
-  return [...byId.values()].sort((a,b)=>a.seq-b.seq);
-}
 
 function Shell(){
   const {width,height}=useWindowDimensions();
@@ -25,8 +20,8 @@ function Shell(){
   const [drawer,show]=useState(false);
   const [dark,setDark]=useState(()=>native.theme());
   const [data,setData]=useState(null);
-  const [messages,setMessages]=useState([]);
-  const [more,setMore]=useState(false);
+  const [history,updateHistory]=useReducer(historyReducer,initialHistory);
+  const {messages,hasMore:more}=history;
   const [error,notify]=useState('');
   const [round,setRound]=useState(null);
   const [thinking,setThinking]=useState(false);
@@ -42,9 +37,6 @@ function Shell(){
   const [keyboard,setKeyboard]=useState(0);
   const version=useRef('');
   const revision=useRef(0);
-  const cacheRevision=useRef(0);
-  const invalidateSpeech=(rows,retained=new Set())=>rows.map(row=>row.replay && !retained.has(row.id) && !row.media?.mime_type?.startsWith('audio/')
-    ? {...row,replay:false} : row);
   const snapshot=data?.snapshot;
   const bg=dark?'#151c24':'#f2f8fc',fg=dark?'#eaf2ff':'#193551';
   const menuTheme={...(dark?night:light),name:dark?'dark':'light',accent:'#66CCFF'};
@@ -61,18 +53,14 @@ function Shell(){
         audio(p.snapshot.audio);
         setRound(p.snapshot.active_round);
         setData({...p,snapshot:{...p.snapshot,moments_revision:revision.current}});
-        const cleared=cacheRevision.current!==p.cache_revision;
-        cacheRevision.current=p.cache_revision;
-        setMessages(old=>merge(changed?[]:cleared?invalidateSpeech(old):old,p.snapshot.history.messages));
-        if(changed){setMore(p.snapshot.history.has_more);setThinking(false);}
+        updateHistory({type,payload:p});
+        if(changed)setThinking(false);
       } else if (type==='cache.cleared'){
-        cacheRevision.current++;
-        const retained=new Set(p.retained_ids||[]);
-        setMessages(old=>invalidateSpeech(old,retained));
+        updateHistory({type,payload:p});
       } else if (type==='audio'){
         audio(p);
       } else if(['message.accepted','message.updated','present_segment'].includes(type)){
-        setMessages(old=>merge(old,[p.message]));
+        updateHistory({type,payload:p});
         if(type==='present_segment')setThinking(false);
       } else if(type==='chat.state'){
         setThinking(p.state==='thinking');
@@ -80,8 +68,9 @@ function Shell(){
       }
       else if(type==='round_finished')setThinking(false);
       else if(type==='failure'||type.endsWith('.error'))notify(p.error || '操作失败');
-      else if(['memory.index_updated','moments.updated','moments.unread','dynamics.checked'].includes(type)){
-        if (p.reason!=='read' && type!=='memory.index_updated')revision.current++;
+      else if(['memory.index_updated','memory.index_error','moments.updated','moments.unread','dynamics.checked'].includes(type)){
+        if(type==='memory.index_error')notify(p.error || '索引建立失败');
+        if (p.reason!=='read' && !type.startsWith('memory.'))revision.current++;
         attach().catch(fail);
       }
       if(p.expression_id)web.current?.injectJavaScript('window.setExpression?.('+JSON.stringify(p.expression_id)+');true;');
@@ -113,8 +102,8 @@ function Shell(){
     const before_seq=messages[0]?.seq;
     if(!before_seq)return;
     const result=await invoke('history_page',{before_seq});
-    setMessages(old=>merge(old,result.messages));
-    setMore(result.has_more);
+    const {profile,runtime,revision}=history;
+    updateHistory({type:'older',payload:{...result,profile,runtime,revision}});
   }
   const common={snapshot,dark,notify,close,refresh};
   return <SafeAreaView edges={['top','left','right']} style={[s.fill,{backgroundColor:bg}]}>

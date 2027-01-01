@@ -19,7 +19,9 @@ WINDOW_TITLE = "洛天依 · AgentluoChat Lite"
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="agentluo-lite", description="AgentluoChat Lite 本地桌面程序")
     parser.add_argument("--root", type=Path, default=None, help="安装根目录（默认可执行文件所在目录）")
-    parser.add_argument("--smoke", action="store_true", help="内存/界面冒烟模式：启动后截图并退出")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--smoke", action="store_true", help="内存/界面冒烟模式：启动后截图并退出")
+    mode.add_argument("--check-runtime", type=Path, metavar="JSON", help="在临时目录离线验证运行依赖，写入新报告并退出")
     parser.add_argument("--smoke-out", type=Path, default=None, help="冒烟报告 JSON（截图保存在同名 .png）")
     parser.add_argument("--smoke-delay", type=float, default=2500.0, help="冒烟截图前等待毫秒")
     parser.add_argument("--allow-multiple", action="store_true", help="跳过单实例互斥（测试用）")
@@ -83,6 +85,94 @@ def _smoke_payload(window, root: Path, native_ready: bool, shot_path: Path, shot
     }
 
 
+def _background_samples(image, area, scale: float = 1.0) -> list[int]:
+    """取舞台上沿三个点的亮度。整窗用逻辑坐标，帧缓冲直接使用物理像素。"""
+    y = round((area.y() + area.height() * 0.1) * scale)
+    samples = []
+    for ratio in (0.1, 0.4, 0.7):
+        x = round((area.x() + area.width() * ratio) * scale)
+        if not image.valid(x, y):
+            return []
+        samples.append(image.pixelColor(x, y).value())
+    return samples
+
+
+def _background_visible(samples: list[int]) -> bool:
+    return bool(samples) and min(samples) > 30
+
+
+def _framebuffer_diagnostics(live) -> dict:
+    result = {
+        "framebuffer_size": None,
+        "framebuffer_background_samples": [],
+        "framebuffer_background_visible": None,
+        "framebuffer_error": "",
+    }
+    if not live.ready:
+        result["framebuffer_error"] = "live2d_not_ready"
+        return result
+    try:
+        frame = live.grabFramebuffer()
+        result["framebuffer_size"] = [frame.width(), frame.height()]
+        samples = _background_samples(frame, frame.rect())
+        if samples:
+            result["framebuffer_background_samples"] = samples
+            result["framebuffer_background_visible"] = _background_visible(samples)
+        else:
+            result["framebuffer_error"] = "framebuffer_empty"
+    except Exception as exc:  # noqa: BLE001
+        result["framebuffer_error"] = type(exc).__name__
+        log.warning("读取 Live2D 帧缓冲失败：%s", result["framebuffer_error"])
+    return result
+
+
+def _capture_smoke_report(window, root: Path, native_ready: bool, shot_path: Path) -> dict:
+    visible = window.isVisible()
+    handle = window.windowHandle()
+    exposed = handle is not None and handle.isExposed()
+    failures = []
+    if not visible:
+        failures.append("window_hidden")
+    if not exposed:
+        failures.append("window_not_exposed")
+    shot_ok = False
+    samples = []
+    try:
+        # 只用实际整窗截图验收。QWidget.grab() 重绘父控件可能掩盖舞台黑底。
+        shot = window.screen().grabWindow(int(window.winId()))
+        if shot.isNull():
+            failures.append("screenshot_empty")
+        else:
+            shot_ok = shot.save(str(shot_path))
+            if not shot_ok:
+                failures.append("screenshot_save_failed")
+            samples = _background_samples(shot.toImage(), window.stage.geometry(), shot.devicePixelRatio())
+            if not samples:
+                failures.append("stage_out_of_bounds")
+    except Exception:  # noqa: BLE001
+        log.exception("读取窗口画面失败")
+        failures.append("screenshot_capture_failed")
+
+    payload = _smoke_payload(window, root, native_ready, shot_path, shot_ok)
+    background_visible = shot_ok and _background_visible(samples)
+    if visible and exposed and shot_ok and samples and not background_visible:
+        failures.append("background_dark")
+    for key in ("ready", "native_live2d", "live2d_ready"):
+        if not payload[key]:
+            failures.append(key + "_failed")
+    payload.update(
+        window_visible=visible,
+        window_exposed=exposed,
+        window_background_samples=samples,
+        background_visible=background_visible,
+        smoke_failures=failures,
+        ok=payload["ok"] and visible and exposed and background_visible,
+    )
+    # grabFramebuffer 可能触发重绘，必须在整窗截图和判定完成后单独读取。
+    payload.update(_framebuffer_diagnostics(window.stage.live))
+    return payload
+
+
 def _install_smoke_hooks(app, window, engine, args: argparse.Namespace, paths: InstallPaths, root: Path, native_ready: bool) -> None:  # noqa: ANN001
     from PySide6.QtCore import QTimer
 
@@ -93,26 +183,7 @@ def _install_smoke_hooks(app, window, engine, args: argparse.Namespace, paths: I
         if finished["done"]:
             return
         finished["done"] = True
-        shot_ok = False
-        background_visible = False
-        try:
-            # 读取实际窗口，避免 QWidget.grab() 重绘父控件时掩盖舞台黑底。
-            shot = window.screen().grabWindow(int(window.winId()))
-            shot_ok = shot.save(str(shot_path))
-            if shot_ok:
-                image = shot.toImage()
-                scale = shot.devicePixelRatio()
-                stage = window.stage.geometry()
-                background_visible = all(
-                    image.pixelColor(round((stage.x() + stage.width() * x) * scale),
-                                     round((stage.y() + stage.height() * 0.1) * scale)).value() > 30
-                    for x in (0.1, 0.4, 0.7)
-                )
-        except Exception:  # noqa: BLE001
-            log.exception("读取窗口画面失败")
-        payload = _smoke_payload(window, root, native_ready, shot_path, shot_ok)
-        payload["background_visible"] = background_visible
-        payload["ok"] = payload["ok"] and background_visible
+        payload = _capture_smoke_report(window, root, native_ready, shot_path)
         _write_smoke_report(report_path, payload)
         window.request_quit()
 
@@ -162,6 +233,10 @@ def _show_directory_error(root: Path, error: PathError) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.check_runtime is not None:
+        from agentluo_lite.desktop.runtime_check import check_runtime
+
+        return check_runtime(args.check_runtime)
     root = (args.root or default_install_root()).expanduser().resolve()
     guard = SingleInstanceGuard(root)
     engine = None

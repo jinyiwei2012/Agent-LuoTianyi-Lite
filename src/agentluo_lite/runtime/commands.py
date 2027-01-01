@@ -51,7 +51,7 @@ Command = Literal[
 COMMANDS: dict[Command, Callable[..., Any]] = {
     "backup": Core.backup,
     "bootstrap": Core.bootstrap,
-    "cache_size": Core.cache_size,
+    "cache_size": Core.measure_cache,
     "call_records": Core.call_records,
     "cancel_build_index": Core.cancel_build_index,
     "clear_cache": Core.clear_cache,

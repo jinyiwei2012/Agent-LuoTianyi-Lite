@@ -32,9 +32,11 @@ class ChromaVectorIndex:
     def __init__(self, index_root: Path):
         self._directory = index_root / "chroma"
         self._client: Any = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
-    def _open(self):
+    @contextmanager
+    def _opened(self) -> Iterator[Any]:
+        # 整个本地操作期间持锁，查询恢复时不能关闭仍在写入或清理的客户端。
         with self._lock:
             if self._client is None:
                 import chromadb
@@ -43,36 +45,62 @@ class ChromaVectorIndex:
                 self._directory.mkdir(parents=True, exist_ok=True)
                 self._client = chromadb.PersistentClient(
                     path=str(self._directory),
-                    settings=Settings(anonymized_telemetry=False, allow_reset=False),
+                    # PersistentClient 仍会从环境选择 API。桌面索引始终使用本机数据库。
+                    settings=Settings(
+                        chroma_api_impl="chromadb.api.rust.RustBindingsAPI",
+                        anonymized_telemetry=False,
+                        allow_reset=False,
+                        chroma_otel_collection_endpoint="",
+                        chroma_otel_granularity=None,
+                    ),
                 )
-            return self._client
+            yield self._client
 
     def reset(self, name: str) -> str:
         generation = f"{name}_{uuid.uuid4().hex}"
-        self._open().create_collection(name=generation, metadata={"hnsw:space": "cosine"})
+        with self._opened() as client:
+            client.create_collection(name=generation, metadata={"hnsw:space": "cosine"})
         return generation
 
     def prune(self, keep: str | None) -> None:
-        client = self._open()
-        for collection in client.list_collections():
-            name = collection.name
-            if name != keep and re.fullmatch(r"memory_[0-9a-f]{16}(_[0-9a-f]{32})?", name):
-                client.delete_collection(name)
+        with self._opened() as client:
+            for collection in client.list_collections():
+                name = collection.name
+                if name != keep and re.fullmatch(r"memory_[0-9a-f]{16}(_[0-9a-f]{32})?", name):
+                    client.delete_collection(name)
 
     def upsert(self, name: str, ids: list[str], vectors: list[list[float]]) -> None:
-        self._open().get_collection(name).upsert(ids=ids, embeddings=vectors)
+        with self._opened() as client:
+            client.get_collection(name).upsert(ids=ids, embeddings=vectors)
 
     def query(self, name: str, vector: list[float], limit: int) -> list[str]:
-        result = self._open().get_collection(name).query(
-            query_embeddings=[vector], n_results=limit, include=["distances"]
-        )
-        return result["ids"][0]
+        from chromadb.errors import InternalError
+
+        def search(client: Any) -> list[str]:
+            result = client.get_collection(name).query(
+                query_embeddings=[vector], n_results=limit, include=["distances"]
+            )
+            return result["ids"][0]
+
+        with self._opened() as client:
+            try:
+                return search(client)
+            except InternalError as exc:
+                # Chroma 1.5.9 清理临时集合后偶发旧集合读句柄失效。只重开同一库并重试
+                # 一次本地查询，复用现有向量。重试失败仍交由调用方报告，不重建或外发。
+                if "Error creating hnsw segment reader: Nothing found on disk" not in str(exc) or not hasattr(client, "close"):
+                    raise
+                self.close()
+                with self._opened() as reopened:
+                    return search(reopened)
 
     def count(self, name: str) -> int:
-        return int(self._open().get_collection(name).count())
+        with self._opened() as client:
+            return int(client.get_collection(name).count())
 
     def delete(self, name: str, ids: list[str]) -> None:
-        self._open().get_collection(name).delete(ids=ids)
+        with self._opened() as client:
+            client.get_collection(name).delete(ids=ids)
 
     def close(self) -> None:
         with self._lock:

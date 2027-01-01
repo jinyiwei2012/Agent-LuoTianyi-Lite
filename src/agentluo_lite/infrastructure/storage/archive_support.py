@@ -11,7 +11,7 @@ import stat
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, TypeVar
+from typing import Any, BinaryIO, Callable, Iterator, TypeVar
 
 from agentluo_lite.infrastructure.storage.settings_schema import MAX_PREFERENCE_LENGTH
 from agentluo_lite.infrastructure.timeutil import BEIJING, get_zone, now_iso, parse_iso
@@ -35,15 +35,13 @@ class ArchiveError(ValueError):
     pass
 
 
-def _sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+def _unique_object(pairs: list[tuple[str, Any]], *, keys: dict[str, str] | None = None) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
             raise ArchiveError("JSON 包含重复键")
+        if keys is not None and len(key) <= 64:
+            key = keys.setdefault(key, key) if len(keys) < 512 else keys.get(key, key)
         result[key] = value
     return result
 
@@ -90,21 +88,31 @@ def _check_size(name: str, size: int, upstream: bool) -> None:
         raise ArchiveError("归档内单个文件超过 64 MiB")
 
 
-def _read_members(path: Path, *, upstream: bool) -> tuple[dict[str, bytes], str]:
-    """原项目导入需要完整的 JSON 和媒体字节。"""
-    def read(handle: BinaryIO, size: int) -> bytes:
-        data = handle.read(size + 1)
-        if len(data) != size:
+def _member_blocks(handle: BinaryIO, size: int) -> Iterator[bytes]:
+    """只读声明的字节数。目录包在读取期间也可能被改写。"""
+    while size:
+        block = handle.read(min(size, 256 * 1024))
+        if not block:
             raise ArchiveError("归档内文件长度不符")
-        return data
+        size -= len(block)
+        yield block
+    if handle.read(1):
+        raise ArchiveError("归档文件在读取期间发生变化")
 
-    return _scan_members(path, upstream=upstream, read=read)
+
+def _hash_member(handle: BinaryIO, size: int, target: BinaryIO | None = None) -> str:
+    digest = hashlib.sha256()
+    for block in _member_blocks(handle, size):
+        digest.update(block)
+        if target is not None:
+            target.write(block)
+    return digest.hexdigest()
 
 
 _T = TypeVar("_T")
 
 
-def _scan_members(path: Path, *, upstream: bool, read: Callable[[BinaryIO, int], _T]) -> tuple[dict[str, _T], str]:
+def _scan_members(path: Path, *, upstream: bool, read: Callable[[str, BinaryIO, int], _T]) -> tuple[dict[str, _T], str]:
     """对 ZIP 与目录包执行统一检查，通过后逐个交由调用方限量读取。"""
     path = Path(path)
     if not path.exists():
@@ -151,7 +159,7 @@ def _scan_members(path: Path, *, upstream: bool, read: Callable[[BinaryIO, int],
                     raise ArchiveError("归档条目过多或展开后过大")
                 try:
                     with open(full, "rb") as handle:
-                        members[rel] = read(handle, size)
+                        members[rel] = read(rel, handle, size)
                 except OSError as exc:
                     raise ArchiveError("归档文件无法读取") from exc
         return members, "dir"
@@ -177,7 +185,7 @@ def _scan_members(path: Path, *, upstream: bool, read: Callable[[BinaryIO, int],
                 if total > MAX_EXPANDED_BYTES:
                     raise ArchiveError("归档展开后过大")
                 with archive.open(info) as handle:
-                    members[name] = read(handle, info.file_size)
+                    members[name] = read(name, handle, info.file_size)
     except ArchiveError:
         raise
     except (zipfile.BadZipFile, OSError, RuntimeError) as exc:

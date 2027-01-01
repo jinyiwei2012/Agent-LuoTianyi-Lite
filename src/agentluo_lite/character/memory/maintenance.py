@@ -10,7 +10,7 @@ from typing import Any
 from agentluo_lite.character.memory.service import MemoryService
 from agentluo_lite.infrastructure.models.client import ModelClient
 from agentluo_lite.character.cognition.prompts import PromptLibrary
-from agentluo_lite.infrastructure.models.config import ModelConfigService
+from agentluo_lite.infrastructure.models.config import Endpoint, ModelConfigService
 from agentluo_lite.infrastructure.storage.chat_db import ChatDB
 from agentluo_lite.infrastructure.textutil import PROFILE_LIMIT, SUMMARY_INPUT_LIMIT, row_meta, strip_code_fence
 from agentluo_lite.infrastructure.timeutil import beijing_date_str, local_iso, now_iso
@@ -155,7 +155,7 @@ class MaintenanceService:
             parts.append("【近期对话】\n" + "\n".join(lines))
         return "\n".join(parts) if parts else "（这是你们的第一次对话）"
 
-    async def compact_if_needed(self) -> bool:
+    async def compact_if_needed(self, *, endpoint: Endpoint | None = None) -> bool:
         state = self.chat_db.get_context()
         rows = self.chat_db.query(
             "SELECT * FROM messages WHERE status='displayed' AND history_only=0 AND read_only=0 AND seq > ? "
@@ -181,7 +181,7 @@ class MaintenanceService:
         )
         try:
             summary = await self.client.chat(
-                "function", [{"role": "user", "content": prompt}], temperature=0.2, max_tokens=800
+                "function", [{"role": "user", "content": prompt}], temperature=0.2, max_tokens=800, endpoint=endpoint,
             )
         except Exception as exc:  # noqa: BLE001
             log.info("摘要生成失败，保留旧摘要：%s", type(exc).__name__)
@@ -201,7 +201,7 @@ class MaintenanceService:
                 return False
         return True
 
-    async def update_profile(self, *, force: bool = False) -> str | None:
+    async def update_profile(self, *, force: bool = False, endpoint: Endpoint | None = None) -> str | None:
         state = self.chat_db.get_profile()
         current = str(state.get("description") or "")[:PROFILE_LIMIT]
         rows = self.chat_db.query(
@@ -219,8 +219,10 @@ class MaintenanceService:
         history = "更早对话总结" + summary + "\n最近对话：\n" + "\n".join(recent)
         prompt = self.prompts.render("user_profile_update_prompt", current_profile=current or "", history=history)
         try:
+            endpoint = endpoint or self.config.endpoint("function")
             response = await self.client.chat(
-                "function", [{"role": "user", "content": prompt}], json_mode=True, temperature=0.2, max_tokens=1200
+                "function", [{"role": "user", "content": prompt}], json_mode=True, temperature=0.2, max_tokens=1200,
+                endpoint=endpoint,
             )
             merged, required, corrected = apply_profile_changes(response, current, recent)
         except Exception as exc:  # noqa: BLE001
@@ -233,7 +235,7 @@ class MaintenanceService:
                 if new_profile == current:
                     return None
             if len(new_profile) > PROFILE_LIMIT:
-                compressed = await self._compress_profile(new_profile, required)
+                compressed = await self._compress_profile(new_profile, required, endpoint)
                 if compressed:
                     new_profile = compressed
                 elif corrected != current and len(corrected) <= len(current):
@@ -252,7 +254,7 @@ class MaintenanceService:
                 return None
         return new_profile
 
-    async def _compress_profile(self, merged: str, required: set[int]) -> str:
+    async def _compress_profile(self, merged: str, required: set[int], endpoint: Endpoint) -> str:
         sentences = [s for s in re.split(r"(?<=[。！？；\n])", merged) if s]
         protected: set[int] = set()
         offset = 0
@@ -268,10 +270,12 @@ class MaintenanceService:
         )
         try:
             answer = await self.client.chat(
-                "function", [{"role": "user", "content": prompt}], json_mode=True, temperature=0.0, max_tokens=400
+                "function", [{"role": "user", "content": prompt}], json_mode=True, temperature=0.0, max_tokens=400,
+                endpoint=endpoint,
             )
             data = json.loads(strip_code_fence(answer))
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.info("画像压缩失败：%s", type(exc).__name__)
             return ""
         order = data.get("order") if isinstance(data, dict) else None
         if not isinstance(order, list) or any(type(i) is not int for i in order) or sorted(order) != list(range(len(sentences))):
@@ -285,14 +289,16 @@ class MaintenanceService:
 
     async def run_cycle(self, *, force_profile: bool = False) -> dict[str, Any]:
         result: dict[str, Any] = {"compacted": False, "profile_updated": False}
+        # 画像会使用刚生成的摘要，整个维护周期只能交给同一服务。
+        endpoint = self.config.endpoint("function")
         try:
-            result["compacted"] = await self.compact_if_needed()
+            result["compacted"] = await self.compact_if_needed(endpoint=endpoint)
         except Exception as exc:  # noqa: BLE001
             log.info("摘要维护失败：%s", type(exc).__name__)
         rounds = int(self.chat_db.get_kv("rounds_since_profile", "0") or 0)
         if force_profile or rounds >= self.profile_every_rounds:
             try:
-                profile = await self.update_profile(force=force_profile)
+                profile = await self.update_profile(force=force_profile, endpoint=endpoint)
                 result["profile_updated"] = profile is not None
                 if profile is not None:
                     result["profile"] = profile

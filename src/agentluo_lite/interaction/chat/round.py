@@ -4,11 +4,14 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Any
 
+from agentluo_lite.infrastructure.models.config import Endpoint
+
 
 @dataclass
 class ActiveRound:
     round_id: str
     inputs: list[dict[str, Any]]
+    tts_endpoint: Endpoint | None = field(repr=False)
     proactive: bool = False
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=32))
     generation_task: asyncio.Task | None = None

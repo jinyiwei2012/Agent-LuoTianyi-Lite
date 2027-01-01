@@ -822,6 +822,21 @@ def test_models_registry_controls_and_payload_rules(window_factory, qt_app, monk
     ]
 
 
+@pytest.mark.parametrize("result,notice", [("cancelled", "已取消"), ("error", "配置已变更")])
+def test_rebuild_outcome_is_visible_alongside_usable_index(window_factory, qt_app, result, notice):
+    window, engine = window_factory(show=True)
+    settings = _open_settings(window, qt_app)
+    engine.event_received.emit({
+        "type": "memory.index_error" if result == "error" else "memory.index_updated",
+        "state": "ready", "build_active": False, "enabled": True, "indexed_chunks": 1,
+        "counts": {"items": 1, "chunks": 1}, "progress": {"status": result, "error": notice},
+    })
+    _pump(qt_app)
+    assert "已向量化 1" in settings.memory_status.text()
+    assert notice in settings.memory_progress.text() and "已完成" not in settings.memory_progress.text()
+    assert settings.build_index_btn.isEnabled() and not settings.cancel_index_btn.isEnabled()
+
+
 def test_memory_ui_uses_build_active_and_fences_stale_callbacks(window_factory, qt_app, monkeypatch) -> None:
     window, engine = window_factory(show=True)
     settings = _open_settings(window, qt_app)
@@ -1949,6 +1964,21 @@ def test_settings_modes_help_and_separate_cache_tab(window_factory, qt_app):
     buttons[0].click()
     _pump(qt_app)
     assert qt_app.activeModalWidget() is None
+
+    for title, topics in (
+        ("动态、日记与托盘", ("退出程序", "程序运行")),
+        ("数据发送范围", ("聊天", "功能", "图片", "语音合成", "向量化", "重排", "计费")),
+    ):
+        button = next(b for b in tabs.currentWidget().findChildren(QToolButton)
+                      if b.accessibleName() == title + "的说明")
+        button.click()
+        _pump(qt_app)
+        popup = qt_app.activeModalWidget()
+        text = popup.findChild(QLabel).text()
+        popup.accept()
+        _pump(qt_app)
+        for topic in topics:
+            assert topic in text
 
 
 def test_replay_button_keeps_wrapped_reply_visible(qt_app):

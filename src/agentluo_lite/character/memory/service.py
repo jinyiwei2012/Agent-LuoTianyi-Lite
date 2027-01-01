@@ -333,6 +333,10 @@ class MemoryService:
         return item_id
 
     # ------------------------------------------------------------------ 索引建立
+    def begin_build(self) -> None:
+        """从任务获准时就清空上次进度，不改动已发布的索引。"""
+        self._build_progress = {"status": "building", "processed": 0, "total": 0, "error": ""}
+
     async def build_index(
         self,
         *,
@@ -341,18 +345,43 @@ class MemoryService:
         endpoint: Endpoint | None = None,
     ) -> dict[str, Any]:
         """用户确认后建立索引：稳定快照 → 嵌入/写入新集合 → 补齐新增 → 核验 → 切换元数据。"""
-        endpoint = endpoint or self.config.endpoint("embedding")
-        if not endpoint.ready:
-            raise ModelNotReady("文本向量化未就绪，无法建立索引")
-        async with self._build_lock:
-            self._build_running = True
-            try:
-                self.client.check_binding(endpoint)
-                return await self._build_index_locked(
-                    progress=progress, cancel_event=cancel_event, endpoint=endpoint
-                )
-            finally:
-                self._build_running = False
+        self.begin_build()
+        try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError
+            endpoint = endpoint or self.config.endpoint("embedding")
+            if not endpoint.ready:
+                raise ModelNotReady("文本向量化未就绪，无法建立索引")
+            async with self._build_lock:
+                self._build_running = True
+                try:
+                    self.client.check_binding(endpoint)
+                    return await self._build_index_locked(
+                        progress=progress, cancel_event=cancel_event, endpoint=endpoint
+                    )
+                finally:
+                    self._build_running = False
+        except asyncio.CancelledError:
+            # 发布指针已切换后只剩清理，此时取消不能撤销成功的构建。
+            if self._build_progress["status"] == "building":
+                self._build_progress.update(status="cancelled", error="已取消建立索引")
+            raise
+        except Exception as exc:
+            message = self._build_error(exc)
+            log.warning("建立长期回忆索引失败：%s", message)
+            self._build_progress.update(status="error", error=message)
+            if progress is not None:
+                try:
+                    progress(dict(self._build_progress))
+                except Exception:  # noqa: BLE001
+                    log.warning("发送索引建立失败进度时出错")
+            if isinstance(exc, ModelError):
+                raise
+            raise ModelError(message) from exc
+
+    @staticmethod
+    def _build_error(exc: Exception) -> str:
+        return str(exc)[:200] if isinstance(exc, ModelError) else f"索引建立失败（{type(exc).__name__}）"
 
     async def _build_index_locked(
         self,
@@ -386,7 +415,6 @@ class MemoryService:
         if not isinstance(active, str) or not active:
             active = None
             self._write_meta(meta)
-        self._build_progress = {"status": "building", "processed": 0, "total": 0, "error": ""}
         processed_ids: set[str] = set()
         deletions = self._deletions
 
@@ -476,20 +504,11 @@ class MemoryService:
         except asyncio.CancelledError:
             if active is None:
                 self._write_meta({**meta, "status": "error", "error": "索引建立被中断（退出/取消），需要重新确认建立"})
-            self._build_progress = {"status": "error", "processed": 0, "total": 0, "error": "索引建立被中断"}
             raise
         except Exception as exc:  # noqa: BLE001
-            message = str(exc)[:200] if isinstance(exc, ModelError) else f"索引建立失败（{type(exc).__name__}）"
-            log.warning("建立长期回忆索引失败：%s", message)
             if active is None:
-                self._write_meta({**meta, "status": "error", "error": message})
-            self._build_progress = {"status": "error", "processed": len(processed_ids), "total": 0, "error": message}
-            if progress is not None:
-                try:
-                    progress(dict(self._build_progress))
-                except Exception:  # noqa: BLE001
-                    pass
-            raise ModelError(message) from exc
+                self._write_meta({**meta, "status": "error", "error": self._build_error(exc)})
+            raise
         finally:
             # 工作线程已结算。清理失败不应撤销已发布代次，下一次显式重建仍会清理。
             try:
@@ -758,6 +777,3 @@ class MemoryService:
                 log.warning("删除记忆时清理向量索引失败：%s", type(exc).__name__)
                 self._write_meta({**meta, "status": "error", "error": "向量索引需要重新建立"})
         return True
-
-    def stats(self) -> dict[str, Any]:
-        return {**self.db.counts(), "recall": self.recall_status()}

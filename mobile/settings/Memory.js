@@ -55,6 +55,9 @@ export default function Memory() {
           ? dialog({title:'开启长期回忆',text:RETRIEVE,confirm:()=>submit('set_recall_enabled',{enabled})})
           : submit('set_recall_enabled',{enabled})}/>
       <Caption>{status.state === 'ready' ? '索引已就绪' : status.reason}</Caption>
+      {!building && progress?.status === 'cancelled' && <Caption>上次建立已取消。</Caption>}
+      {!building && progress?.status === 'error' &&
+        <Caption>上次建立未完成。{progress.error}</Caption>}
       {building ? <>
         <Caption>正在建立索引 · {progress?.processed ?? 0} / {progress?.total ?? 0}</Caption>
         <Button label="取消建立" onPress={()=>submit('cancel_build_index')}/>

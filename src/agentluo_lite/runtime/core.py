@@ -32,7 +32,7 @@ from agentluo_lite.infrastructure.lifecycle import (
 )
 from agentluo_lite.infrastructure.models.client import ModelError, ModelNotReady
 from agentluo_lite.infrastructure.models.config import PURPOSES
-from agentluo_lite.infrastructure.platform.paths import InstallPaths, ProfilePaths
+from agentluo_lite.infrastructure.platform.paths import InstallPaths, PathError, ProfilePaths
 from agentluo_lite.infrastructure.platform.secrets import SecretStore
 from agentluo_lite.infrastructure.storage.archive import (
     ArchiveError,
@@ -61,6 +61,14 @@ class _IndexBuild:
     memory: Any
     task: asyncio.Task | None = None
     active: bool = True
+    started: bool = False
+    outcome: str = ""
+
+    def request_cancel(self) -> None:
+        self.cancel.set()
+        # 首次调度前直接取消 Task 会跳过整个协程，包括取消结果和通知。
+        if self.started and self.task is not None and not self.task.done():
+            self.task.cancel()
 
 
 class Core:
@@ -135,6 +143,7 @@ class Core:
         return build_services(self, profile)
 
     def _install_services(self, services: ProfileServices) -> None:
+        same_profile = self._services is not None and self.profile.version == services.profile.version
         self._profile_generation += 1
         self._services = services
         self.profile = services.profile
@@ -150,9 +159,13 @@ class Core:
         self.singing = services.singing
         self.moments = services.moments
         self.chat = services.chat
-        events = self.events.scoped(self.profile.version) if self.admission is not None else self.events
+        events = self.chat.events
         self.settings = SettingsActions(self.config, events, self.chat.set_proactive_enabled)
-        self.cache = ProfileCache(self.paths.cache / self.profile.version, events)
+        if same_profile:
+            # 切换回滚只重建服务，手机页面仍持有本档案之前的清理代次。
+            self.cache.events = events
+        else:
+            self.cache = ProfileCache(self.paths.cache / self.profile.version, events)
         self.dynamic = services.dynamic
         self.diary = services.diary
         self._diary_start_pending = self.admission is not None
@@ -265,8 +278,7 @@ class Core:
             task.cancel()
         build = self._index_build
         if build is not None and build.task is not None and not build.task.done():
-            build.cancel.set()
-            build.task.cancel()
+            build.request_cancel()
         self._shutdown_task = asyncio.create_task(self._shutdown_owned(), name="core-shutdown")
         return self._shutdown_task
 
@@ -453,6 +465,7 @@ class Core:
     async def bootstrap(self) -> dict[str, Any]:
         profile = self.chat_db.get_profile()
         context = self.chat_db.get_context()
+        recall = self._memory_status_for()
         return {
             "version": "0.1.0",
             "active_round": self.chat.active_round,
@@ -471,7 +484,7 @@ class Core:
             "models": self.config.status(),
             "preferences": self.config.preferences(),
             "settings": self.settings.view(),
-            "memory": self.memory.stats(),
+            "memory": {**recall["counts"], "recall": recall},
             "moments_unread": self.moments.unread_count(),
             "avatar": self.avatar_info(),
             "singing": self.singing.catalog_view(),
@@ -748,7 +761,6 @@ class Core:
         status["profile_version"] = target.profile.version
         status["build_active"] = active
         status["progress"] = target.build_progress()
-        status["counts"] = target.db.counts()
         return status
 
     async def memory_status(self) -> dict[str, Any]:
@@ -770,8 +782,7 @@ class Core:
         task = build.task
         try:
             if task is not None and not task.done():
-                build.cancel.set()
-                task.cancel()
+                build.request_cancel()
                 await wait_future_settled(task)
         finally:
             if self._index_build is build:
@@ -808,6 +819,7 @@ class Core:
         self._index_build = build
         self._index_cancel = cancel_event
         self._index_reserved = True
+        memory.begin_build()
 
         def is_current_build() -> bool:
             return (
@@ -826,7 +838,7 @@ class Core:
                 return
 
             async def send() -> None:
-                if is_current_build():
+                if is_current_build() and build.active:
                     await events.emit(
                         "memory.index_progress", profile_version=profile_version, **payload
                     )
@@ -834,6 +846,7 @@ class Core:
             loop.create_task(send())
 
         async def run() -> None:
+            build.started = True
             cancelled = False
             failure: Exception | None = None
             try:
@@ -846,6 +859,13 @@ class Core:
                 if self._index_build is build:
                     build.active = False
                     self._index_reserved = False
+            if cancelled:
+                # 发布成功后的清理阶段被取消不撤销 ready 结果，回执需按实际终态判断。
+                build.outcome = str(memory.build_progress().get("status") or "cancelled")
+            elif failure is not None:
+                build.outcome = "error"
+            else:
+                build.outcome = "ready"
             if not is_current_build():
                 if cancelled:
                     raise asyncio.CancelledError
@@ -879,7 +899,9 @@ class Core:
             memory = self.memory
             profile_version = self.profile.version
             generation = self._profile_generation
+            live_before = self._index_is_live()
             await self._cancel_live_index()
+            reset = False
             if self._index_build is build_before and not self._index_is_live():
                 reset = memory.reset_orphaned_build()
                 if (
@@ -891,7 +913,10 @@ class Core:
                     await self.events.emit(
                         "memory.index_updated", **self._memory_status_for(memory, build_active=False)
                     )
-            return {"cancelled": True}
+            cancelled = reset or (
+                live_before and build_before is not None and build_before.outcome == "cancelled"
+            )
+            return {"cancelled": cancelled}
         finally:
             permit.release()
 
@@ -980,9 +1005,15 @@ class Core:
     def cache_size(self) -> int:
         return self.cache.cache_size()
 
+    async def measure_cache(self) -> int:
+        return await run_settled(self.cache.cache_size)
+
     async def clear_cache(self) -> dict[str, Any]:
-        self._require_not_paused()
-        return await self.cache.clear_cache(writing=self.chat.has_unfinished_work())
+        permit = self._admit_operation()
+        try:
+            return await self._await_task_settled(self.cache.clear_cache(writing=self.chat.has_unfinished_work))
+        finally:
+            permit.release()
 
     def cached_tts_path(self, message_id: str) -> str:
         return self.chat.cached_tts_path(message_id)
@@ -1084,10 +1115,13 @@ class Core:
         new_version = self.paths.new_version()
         # 即使代号碰撞，也不能复用旧档的凭据、音色或在失败清理时删除旧档。
         if any((root / new_version).exists() for root in (
-            self.paths.secrets_dir, self.paths.data / "voices", self.paths.indexes, self.paths.cache,
+            self.paths.profiles, self.paths.secrets_dir, self.paths.data / "voices", self.paths.indexes, self.paths.cache,
         )):
             raise ArchiveError("目标档案版本已存在，请重新预览后重试")
-        new_profile = self.paths.create_profile(new_version, activate=False)
+        try:
+            new_profile = self.paths.create_profile(new_version, activate=False)
+        except FileExistsError as exc:
+            raise ArchiveError("目标档案版本已存在，请重新预览后重试") from exc
         try:
             writer_result = await run_settled(writer, new_profile)
             result: dict[str, Any] = {
@@ -1111,8 +1145,15 @@ class Core:
             await switch_profile(self, new_version)
             return result
         except BaseException:
-            if not self._lifecycle.sealed and self.paths.active_version() != new_version:
-                shutil.rmtree(new_profile.directory, ignore_errors=True)
+            if not self._lifecycle.sealed and self.profile.version != new_version:
+                # 切换时若不能保证回滚会封锁写入。未封锁时读取标记失败也要保留原始错误。
+                try:
+                    active = self.paths.active_version()
+                except PathError:
+                    active = self.profile.version
+                    log.warning("清理未提交档案时无法读取 data/current，沿用运行中的档案版本")
+                if active != new_version:
+                    shutil.rmtree(new_profile.directory, ignore_errors=True)
             raise
 
     async def commit_archive(

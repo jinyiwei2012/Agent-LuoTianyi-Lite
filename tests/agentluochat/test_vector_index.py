@@ -1,15 +1,69 @@
 """移动向量索引的用户可见排序、生命周期和跨平台召回行为。"""
 import asyncio
 import sqlite3
+import threading
 from contextlib import closing
 from pathlib import Path
 
+import httpx
 import numpy as np
 import pytest
 
 from agentluo_lite.infrastructure.models.client import ModelError
 from agentluo_lite.infrastructure.storage.vector_index import ChromaVectorIndex, SQLiteVectorIndex
-from tests.agentluochat.conftest import configure_one_key, make_core
+from tests.agentluochat.conftest import configure_one_key, make_core, wait_until
+
+
+def test_desktop_index_stays_local_with_chroma_server_environment(tmp_path, monkeypatch):
+    # 机器上其他项目配置的 Chroma 服务不能接管本机档案或离线运行检查。
+    requests = []
+
+    def no_http(client, request, **kwargs):
+        requests.append(request.method)
+        raise AssertionError("尝试访问外部 Chroma 服务")
+
+    monkeypatch.setattr(httpx.Client, "send", no_http)
+    monkeypatch.setenv("CHROMA_API_IMPL", "chromadb.api.fastapi.FastAPI")
+    monkeypatch.setenv("CHROMA_SERVER_HOST", "127.0.0.1")
+    monkeypatch.setenv("CHROMA_SERVER_HTTP_PORT", "65533")
+    with closing(ChromaVectorIndex(tmp_path)) as index:
+        name = index.reset("memory_local")
+        index.upsert(name, ["a"], [[1.0, 0.0]])
+    with closing(ChromaVectorIndex(tmp_path)) as reopened:
+        assert reopened.query(name, [1.0, 0.0], 1) == ["a"]
+    assert not requests
+
+
+@pytest.mark.parametrize("failure", ["once", "persistent", "other"])
+def test_chroma_reader_recovery_reopens_existing_collection_at_most_once(tmp_path, monkeypatch, failure):
+    from chromadb.api.models.Collection import Collection
+    from chromadb.errors import InternalError
+
+    with closing(ChromaVectorIndex(tmp_path)) as index:
+        name = index.reset("memory_published")
+        index.upsert(name, ["published"], [[1.0, 0.0]])
+        query = Collection.query
+        clients = []
+
+        def unavailable(collection, *args, **kwargs):
+            clients.append(index._client)
+            if failure == "other":
+                raise InternalError("another failure")
+            if failure == "persistent" or len(clients) == 1:
+                raise InternalError("Error creating hnsw segment reader: Nothing found on disk")
+            return query(collection, *args, **kwargs)
+
+        monkeypatch.setattr(Collection, "query", unavailable)
+        if failure == "once":
+            assert index.query(name, [1.0, 0.0], 1) == ["published"]
+        else:
+            with pytest.raises(InternalError):
+                index.query(name, [1.0, 0.0], 1)
+        if failure == "other":
+            assert len(clients) == 1
+        else:
+            assert len(clients) == 2 and clients[0] is not clients[1]
+        assert index.count(name) == 1
 
 
 def test_exact_cosine_global_top_across_blocks_and_restart(tmp_path):
@@ -132,9 +186,117 @@ async def test_unreadable_index_pointer_preserves_published_generation(paths, ba
             with pytest.raises(ModelError, match="暂时无法读取"):
                 await core.memory.build_index()
         assert not backend.requests
-        assert (await core.memory_status())["index"] == previous
+        status = await core.memory_status()
+        assert status["index"] == previous
+        assert status["progress"]["status"] == "error" and "无法读取" in status["progress"]["error"]
         assert [row.id for row in (await core.memory.recall("蓝莓")).items] == [item]
     finally:
+        await core.shutdown()
+
+
+@pytest.mark.parametrize("stop", ["cancel", "binding", "lock"])
+async def test_rebuild_reports_current_attempt_before_first_batch(paths, backend, stop):
+    core = make_core(paths, backend, index_factory=SQLiteVectorIndex)
+    try:
+        await configure_one_key(core)
+        await core.set_recall_enabled(True)
+        await core.memory.write_item(kind="chat", source_type="manual", source_id="a", content="蓝莓酸奶")
+        published = await core.memory.build_index()
+        backend.requests.clear()
+        events = []
+        core.events.subscribe(events.append)
+        # 旧索引的可用性和本次构建结果要分别呈现，即使尚未执行第一批。
+        assert (await core.start_build_index())["started"]
+        progress = (await core.memory_status())["progress"]
+        assert progress["status"] == "building" and progress["processed"] == 0
+        snapshot = (await core.bootstrap())["memory"]["recall"]
+        assert snapshot["build_active"] and snapshot["progress"] == progress
+        if stop == "binding":
+            await core.save_manual_model("embedding", model="changed-before-dispatch")
+            await asyncio.wait_for(core._index_task, 5)
+            event_type, state, result = "memory.index_error", "mismatch", "error"
+        else:
+            if stop == "lock":
+                async with core.memory._build_lock:
+                    await asyncio.sleep(0)
+                    await asyncio.wait_for(core.cancel_build_index(), 5)
+            else:
+                await core.cancel_build_index()
+            event_type, state, result = "memory.index_updated", "ready", "cancelled"
+        status = await core.memory_status()
+        assert not backend.requests and not status["build_active"]
+        assert status["state"] == state and status["index"] == published
+        assert status["progress"]["status"] == result and status["progress"]["error"]
+        assert (await core.bootstrap())["memory"]["recall"] == status
+        terminal = [e for e in events if e["type"] == event_type]
+        assert terminal[-1]["progress"] == status["progress"] and not terminal[-1]["build_active"]
+    finally:
+        await core.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_published_prune_reports_not_cancelled_while_real_cancel_does(paths, backend):
+    core = make_core(paths, backend, index_factory=SQLiteVectorIndex)
+    try:
+        await configure_one_key(core)
+        await core.set_recall_enabled(True)
+        await core.memory.write_item(
+            kind="chat", source_type="manual", source_id="prune-1", content="蓝莓酸奶"
+        )
+        original_prune = core.memory._index.prune
+        prune_entered = threading.Event()
+        release_prune = threading.Event()
+
+        def delayed_prune(collection):
+            prune_entered.set()
+            assert release_prune.wait(5)
+            return original_prune(collection)
+
+        core.memory._index.prune = delayed_prune
+        try:
+            assert (await core.start_build_index())["started"] is True
+            await wait_until(prune_entered.is_set, timeout=5)
+            assert core.memory.build_progress()["status"] == "ready"
+            build = core._index_build
+            assert build is not None
+            cancel_task = asyncio.create_task(core.cancel_build_index())
+            await wait_until(lambda: build.cancel.is_set(), timeout=5)
+            release_prune.set()
+            result = await asyncio.wait_for(cancel_task, 5)
+            assert result == {"cancelled": False}
+            status = await core.memory_status()
+            assert status["state"] == "ready" and status["build_active"] is False
+            assert status["progress"]["status"] == "ready"
+            assert (await core.memory.recall("蓝莓酸奶")).available
+        finally:
+            release_prune.set()
+            core.memory._index.prune = original_prune
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original_embed = core.client.embed
+
+        async def blocking_embed(texts, *args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await original_embed(texts, *args, **kwargs)
+
+        core.client.embed = blocking_embed
+        try:
+            assert (await core.start_build_index())["started"] is True
+            await asyncio.wait_for(entered.wait(), 5)
+            result = await asyncio.wait_for(core.cancel_build_index(), 5)
+            assert result == {"cancelled": True}
+            status = await core.memory_status()
+            assert status["state"] == "ready" and status["build_active"] is False
+            assert status["progress"]["status"] == "cancelled"
+            core.client.embed = original_embed
+            assert (await core.memory.recall("蓝莓酸奶")).available
+        finally:
+            release.set()
+            core.client.embed = original_embed
+    finally:
+        release_prune.set()
         await core.shutdown()
 
 
