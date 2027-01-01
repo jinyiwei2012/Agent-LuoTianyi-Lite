@@ -95,20 +95,20 @@
 `mobile/modules/lite-runtime/` 为 Expo 本地模块。正式应用通过 Kotlin 调用 `android/src/main/python/mobile_host.py`，阶段 0 验证入口单独放在 `android/src/probe/`。以下是新增接口约定。
 
 1. 应用进程只启动一次解释器。在专用线程创建 Python 的异步事件循环（asyncio）和唯一的 `Core`。先准备资源、安装路径、密钥接口和事件监听，再启动服务。界面主线程不等待 Python 运算。选择器、音频回执和取消走可并发的控制路径，不能排在等待其结果的长任务之后。
-2. `attach()` 绑定当前页面并返回协议版本、运行实例编号、档案版本、事件序号和首屏快照。初次未建档时只给出建档或迁移入口，沿用核心内部空档案。首次决策完成前不启动会外发数据的任务。界面重建只重新绑定，解绑旧监听。进程被杀时不依赖退出回调保存正本。
+2. `newClientEpoch()` 在每次 JS 模块求值时同步调用 Kotlin 模块的单调本机序号分配器，得到序号和随机绑定令牌；随后 `attach(client_epoch)` 绑定当前页面并返回协议版本、运行实例编号、档案版本、操作代次、绑定令牌、事件序号和首屏快照。每个命令都回送 `client_epoch` 与 `op_generation`；同一模块的断线重连复用代次，模块重建则使用新代次和令牌。Python 只接受不低于当前代次的 attach；旧代次请求拒绝重放。初次未建档时只给出建档或迁移入口，沿用核心内部空档案。首次决策完成前不启动会外发数据的任务。界面重建只重新绑定，解绑旧监听。进程被杀时不依赖退出回调保存正本。
 3. `invoke(request)` 异步调用白名单。以 `runtime/commands.py` 的 `COMMANDS` 操作映射为依据，逐项定义手机输入类型和输出投影。禁止按外部字符串反射调用任意方法。设备控制、原生回执和生命周期由 Kotlin 持有，页面不能伪造。密钥录入仅经专用保存路径传递，不进入普通事件、日志或持久化页面状态。
 4. `onEvent(event)` 由 `infrastructure/events.py` 的 `EventBus`（进程内事件分发器）订阅转发。页面只接收脱敏展示字段。音频字节和文件路径不进入普通事件。原生播放失败必须主动回执，不能依赖事件监听器抛出异常来结束业务等待。
 
 示例中的版本、编号及文本均为测试值。序号按运行实例单调增加，仅统计送往页面的事件。
 
 ```json
-{"v":1,"runtime_id":"r1","profile_version":"p1","op_id":"o1","command":"send_text","args":{"text":"今天吃什么？"}}
-{"v":1,"runtime_id":"r1","profile_version":"p1","op_id":"o1","ok":true,"result":{"accepted":true}}
-{"v":1,"runtime_id":"r1","profile_version":"p1","seq":12,"type":"present_segment","payload":{"round_id":"t1","message":{"id":"m2","text":"小笼包！"},"expression_id":"normal"}}
-{"v":1,"runtime_id":"r1","profile_version":"p1","op_id":"o2","ok":false,"error":{"code":"STALE_PROFILE","message":"档案已切换，请刷新。"}}
+{"v":1,"runtime_id":"r1","profile_version":"p1","client_epoch":"e1","op_generation":3,"op_id":"o1","command":"send_text","args":{"text":"今天吃什么？"}}
+{"v":1,"runtime_id":"r1","profile_version":"p1","client_epoch":"e1","op_generation":3,"op_id":"o1","ok":true,"result":{"accepted":true}}
+{"v":1,"runtime_id":"r1","profile_version":"p1","client_epoch":"e1","op_generation":3,"seq":12,"type":"present_segment","payload":{"round_id":"t1","message":{"id":"m2","text":"小笼包！"},"expression_id":"normal"}}
+{"v":1,"runtime_id":"r1","profile_version":"p1","client_epoch":"e1","op_generation":3,"op_id":"o2","ok":false,"error":{"code":"STALE_PROFILE","message":"档案已更新，请刷新。"}}
 ```
 
-- `op_id` 是本次操作编号，同一实例内重复提交同一编号时合并在途请求或返回原结果，参数冲突拒绝。成功仅表示该命令已完成，回复内容由事件或历史获取。连接重建不重放发送、注册和导入命令。
+- `client_epoch` 由 Kotlin 模块构造时分配：包含进程内单调序号和随机令牌；`op_generation` 使用该序号。`op_id` 在同一代中唯一。同一代内重复提交同一编号时合并在途请求或返回原结果，参数冲突拒绝。档案版本校验优先；档案仍有效但操作代次过期时返回 `STALE_OPERATION`，禁止重放。正在执行的 `commit_archive` 切档成功仍返回结果并携带新档案版本。成功仅表示该命令已完成，回复内容由事件或历史获取。连接重建不重放发送、注册和导入命令。
 - 事件绑定任务创建时的档案版本。切档成功结果同时携带旧请求编号与新版本，新版本以重新绑定快照为准。旧任务迟到结果丢弃。订阅先于快照，暂存期间事件，仅应用快照序号之后的增量。发现缺序、跨实例或页面重建时重读状态、可见历史与活动播放，不重新生成。
 - 可预期错误区分参数、授权、配置、生命周期、档案过期、存储和服务错误。页面显示可执行的下一步，禁止附带原始密钥、请求正文和绝对路径。内部不变量失败记录脱敏上下文并中止对应操作，不伪装成功。
 
