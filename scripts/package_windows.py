@@ -18,10 +18,14 @@ APP = "AgentluoChat-Lite"
 LICENSES = ("LICENSE", "LICENSE.upstream", "NOTICE.md")
 
 
+def _tracked_paths(root: Path, directory: str) -> list[Path]:
+    output = subprocess.check_output(["git", "ls-files", "-z", "--", directory], cwd=root)
+    return [Path(name) for name in output.decode("utf-8").split("\0") if name]
+
+
 def _stage(root: Path, work: Path) -> None:
-    # 从受版本管理的资源清单复制，避免把工作区里额外的录音、图片等打进包。
-    files = subprocess.check_output(["git", "ls-files", "-z", "--", "resources"], cwd=root)
-    names = [Path(name) for name in files.decode("utf-8").split("\0") if name]
+    # 从受版本管理的资源清单复制，避免把工作区里额外的录音、图片和源码打进包。
+    names = _tracked_paths(root, "resources")
     if Path("resources/song_pack/catalog.json") not in names:
         raise RuntimeError("未找到完整的随包资源清单")
     for name in names:
@@ -34,8 +38,11 @@ def _stage(root: Path, work: Path) -> None:
     (work / "scripts").mkdir()
     for script in ("build_agentluochat_windows.ps1", "launch_agentluochat_lite.py"):
         shutil.copyfile(root / "scripts" / script, work / "scripts" / script)
-    for source in (root / "src" / "agentluo_lite").rglob("*.py"):
-        dest = work / source.relative_to(root)
+    for name in _tracked_paths(root, "src/agentluo_lite"):
+        source = root / name
+        if not source.is_file() or source.resolve() != source:
+            raise RuntimeError(f"发布源码缺失或指向其他位置：{name}")
+        dest = work / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, dest)
 

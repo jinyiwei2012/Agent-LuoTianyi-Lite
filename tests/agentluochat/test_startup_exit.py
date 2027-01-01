@@ -621,6 +621,68 @@ def test_engine_ui_sequence_survives_eviction_and_legacy_limit(install_root, mon
         assert engine.wait(8000)
 
 
+def test_engine_rejects_malformed_ui_ids_without_consuming_legacy_quota(install_root, monkeypatch):
+    engine = EngineThread(install_root, transport=httpx.MockTransport(lambda request: httpx.Response(500)))
+    ready = threading.Event()
+    outcomes: list[dict[str, Any]] = []
+    calls = 0
+
+    async def counted(core, state):
+        nonlocal calls
+        calls += 1
+        return calls
+
+    monkeypatch.setitem(engine_module.COMMANDS, "input_state", counted)
+    monkeypatch.setattr(engine_module, "_LEGACY_ID_LIMIT", 1)
+    engine.ready.connect(lambda boot: ready.set(), Qt.ConnectionType.DirectConnection)
+    engine.result.connect(outcomes.append, Qt.ConnectionType.DirectConnection)
+    engine.start()
+    try:
+        assert ready.wait(8)
+        version = engine.core.profile.version
+
+        def send(op, state="typing"):
+            engine.invoke(op, "input_state", (state,), expected_profile_version=version)
+
+        malformed = ("ui-01", "ui-0", "ui-", "ui-1.5", "ui-12345678901234567890")
+        for op in malformed:
+            send(op)
+        _wait_until(lambda: len(outcomes) == len(malformed))
+        assert all(item["ok"] is False and item["error_type"] == "InvalidId" for item in outcomes)
+        assert all("ui-N" in item["error"] for item in outcomes)
+        assert calls == 0
+
+        outcomes.clear()
+        send("ui-5")
+        _wait_until(lambda: len(outcomes) == 1)
+        assert outcomes[0]["ok"] is True and outcomes[0]["value"] == 1
+        send("ui-06")
+        _wait_until(lambda: len(outcomes) == 2)
+        assert outcomes[1]["error_type"] == "InvalidId"
+        send("ui-6")
+        send("ui-5")
+        send("ui-4")
+        _wait_until(lambda: len(outcomes) == 5)
+        assert outcomes[2]["ok"] is True and outcomes[2]["value"] == 2
+        assert outcomes[3] == outcomes[0]
+        assert outcomes[4]["error_type"] == "Expired"
+        assert calls == 2
+
+        outcomes.clear()
+        send("legacy")
+        _wait_until(lambda: len(outcomes) == 1)
+        assert outcomes[0]["ok"] is True and outcomes[0]["value"] == 3
+        send("legacy")
+        send("another")
+        _wait_until(lambda: len(outcomes) == 3)
+        assert outcomes[1] == outcomes[0]
+        assert outcomes[2]["error_type"] == "InvalidId" and "ui-N" in outcomes[2]["error"]
+        assert calls == 3
+    finally:
+        engine.request_shutdown()
+        assert engine.wait(8000)
+
+
 def test_main_shutdown_never_terminates_and_waits_for_local_settlement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     calls: list[tuple[str, Any]] = []
 

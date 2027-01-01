@@ -7,6 +7,9 @@ import zipfile
 from pathlib import Path
 
 _WINDOWS_USER_PATH = re.compile(rb"[a-z]:[\\/]users[\\/][^\\/\x00]+[\\/]", re.IGNORECASE)
+_ELF_MACHINES = (183, 62)  # ELF 的 ARM64 和 x86_64 机器编号
+_ELF_HEADER_SIZE = 64
+_ELF_PROGRAM_HEADER_SIZE = 56
 
 
 def native_libraries(archive, prefix=""):
@@ -58,29 +61,42 @@ def _check_main(archive):
     print("主应用离线入口、角色资源和 Python 模块检查通过")
 
 
+def _check_native_library(name, data, *, main):
+    if data[:6] != b"\x7fELF\x02\x01":
+        raise ValueError(f"非预期的原生库格式 {name}")
+    if main and _WINDOWS_USER_PATH.search(data):
+        raise ValueError(f"原生库含 Windows 用户目录，请核对编译路径映射：{name}")
+    if len(data) < _ELF_HEADER_SIZE:
+        raise ValueError(f"原生库 ELF 头被截断或格式错误：{name}")
+    machine = struct.unpack_from("<H", data, 18)[0]
+    if machine not in _ELF_MACHINES:
+        raise ValueError(f"原生库使用不支持的 ELF 架构（machine={machine}）：{name}")
+    if main and machine != 183:
+        raise ValueError(f"主应用仅支持 ARM64 原生库：{name}")
+    offset = struct.unpack_from("<Q", data, 32)[0]
+    stride, count = struct.unpack_from("<HH", data, 54)
+    if count and (stride < _ELF_PROGRAM_HEADER_SIZE or offset + stride * count > len(data)):
+        raise ValueError(f"原生库 ELF 程序头被截断或格式错误：{name}")
+    for index in range(count):
+        header = struct.unpack_from("<IIQQQQQQ", data, offset + index * stride)
+        if header[0] != 1:  # 只看 PT_LOAD 可加载段
+            continue
+        if header[-1] < 16384 or (header[2] - header[3]) % 16384:
+            if machine == 183:
+                raise ValueError(f"ARM64 加载段不满足 16 KB 对齐 {name}")
+            print(f"仅供 4 KB 模拟器测试 {name}")
+            break
+    return machine
+
+
 def check_apk(apk, *, main=False):
-    counts = {183: 0, 62: 0}  # ELF 的 ARM64 和 x86_64 机器编号
+    counts = {machine: 0 for machine in _ELF_MACHINES}
     with zipfile.ZipFile(apk) as archive:
         if main:
             _check_main(archive)
         for name, data in native_libraries(archive):
-            if data[:6] != b"\x7fELF\x02\x01":
-                raise ValueError(f"非预期的原生库格式 {name}")
-            if main and _WINDOWS_USER_PATH.search(data):
-                raise ValueError(f"原生库含 Windows 用户目录，请核对编译路径映射：{name}")
-            machine = struct.unpack_from("<H", data, 18)[0]
+            machine = _check_native_library(name, data, main=main)
             counts[machine] += 1
-            offset = struct.unpack_from("<Q", data, 32)[0]
-            stride, count = struct.unpack_from("<HH", data, 54)
-            for index in range(count):
-                header = struct.unpack_from("<IIQQQQQQ", data, offset + index * stride)
-                if header[0] != 1:  # 只看 PT_LOAD 可加载段
-                    continue
-                if header[-1] < 16384 or (header[2] - header[3]) % 16384:
-                    if machine == 183:
-                        raise ValueError(f"ARM64 加载段不满足 16 KB 对齐 {name}")
-                    print(f"仅供 4 KB 模拟器测试 {name}")
-                    break
         for directory, machine in (("arm64-v8a", 183), ("x86_64", 62)):
             if any(n.startswith(f"lib/{directory}/") for n in archive.namelist()) and not counts[machine]:
                 raise ValueError(f"未找到 {directory} 原生库")

@@ -112,7 +112,9 @@ class UnreadInbox(QPlainTextEdit):
             rows.append(f"{title} · {_time(entry)}")
             # 每一段对应一个 QTextBlock。正文可能跨行，标题和引用都不能代替正文。
             self._body_blocks[len(rows)] = entry["key"]
-            parts = [entry["content"].strip()]
+            content = entry["content"].strip()
+            # 空或纯空白正文也必须保留一条可见正文行，避免该条永远无法计入已展示。
+            parts = [content or "（无正文）"]
             if entry.get("post_content"):
                 parts.append("原帖：" + entry["post_content"])
             if entry.get("parent_content"):

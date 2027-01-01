@@ -233,6 +233,13 @@ class EngineThread(QThread):
                 expired = sequence <= self._last_ui_sequence
                 if not expired:
                     self._last_ui_sequence = sequence
+            elif op_id.startswith("ui-"):
+                # 畸形 ui- 编号不是规范序号，也不能占用旧式编号兼容配额。
+                self.result.emit({
+                    **request, "ok": False, "error": "操作编号格式无效，请使用递增的 ui-N 编号",
+                    "error_type": "InvalidId",
+                })
+                return
             else:
                 # 兼容旧调用方的任意字符串。达到上限后不能丢弃旧编号，否则可能重复执行。
                 key = hashlib.sha256(op_id.encode()).digest()

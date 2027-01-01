@@ -113,6 +113,8 @@ async def test_creation_and_reopen(tmp_path, resources_template, backend):
             check = dict(text, op_id=str(i), command="cache_size", args={})
             assert (await session.request("invoke", check))["ok"]
         assert (await session.request("invoke", text))["error"]["code"] == "EXPIRED"
+        assert (await session.request("invoke", dict(text, op_id="0", command="cache_size", args={})))[
+            "error"]["code"] == "EXPIRED"
         stale = dict(text, profile_version="p0")
         assert (await session.request("invoke", stale))["error"]["code"] == "STALE_PROFILE"
     finally:
@@ -123,6 +125,191 @@ async def test_creation_and_reopen(tmp_path, resources_template, backend):
         assert state["created"]
         assert state["snapshot"]["models"]["purposes"]["chat"]["ready"]
         assert [m["content"] for m in state["snapshot"]["history"]["messages"]] == ["你好"]
+    finally:
+        await session.core.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_retired_ids_are_bounded_and_reject_old_replay(tmp_path, resources_template, backend):
+    session = make_session(tmp_path, resources_template, backend)
+    try:
+        create = dict(**session.envelope(), op_id="create", command="create_profile", args={})
+        assert (await session.request("invoke", create))["ok"]
+        base = 1767225600000
+
+        def command(seq):
+            return dict(**session.envelope(), op_id=f"{base + seq // 50}-{seq}",
+                        command="cache_size", args={})
+
+        first = command(1)
+        assert (await session.request("invoke", first))["ok"]
+        last = first
+        for seq in range(2, 1001):
+            last = command(seq)
+            assert (await session.request("invoke", last))["ok"]
+        assert (await session.request("invoke", first))["error"]["code"] == "EXPIRED"
+        assert (await session.request("invoke", dict(first, args={"extra": True})))[
+            "error"]["code"] == "EXPIRED"
+        expected = (await session.request("invoke", last))["result"]
+        replay = await session.request("invoke", last)
+        assert replay["ok"] and replay["result"] == expected
+        conflict = dict(last, args={"extra": True})
+        assert (await session.request("invoke", conflict))["error"]["code"] == "CONFLICT"
+        assert len(session.retired) <= host.RETIRED_LIMIT
+        version = session.envelope()["profile_version"]
+        for seq in range(host.RETIRED_LIMIT + 20):
+            session.retire((version, session.op_generation, f"legacy-{seq}"))
+        assert len(session.retired) == host.RETIRED_LIMIT
+    finally:
+        await session.core.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_clock_rollback_and_reload_accept_new_ids_and_reject_evicted(tmp_path, resources_template, backend):
+    session = make_session(tmp_path, resources_template, backend)
+    try:
+        create = dict(**session.envelope(), op_id="create", command="create_profile", args={})
+        assert (await session.request("invoke", create))["ok"]
+        base = 2_000_000_000_000
+
+        def clock(timestamp, counter):
+            return dict(**session.envelope(), op_id=f"{timestamp}-{counter}",
+                        command="cache_size", args={})
+
+        for counter in range(1, 111):
+            assert (await session.request("invoke", clock(base, counter)))["ok"]
+        assert (await session.request("invoke", clock(base, 1)))["error"]["code"] == "EXPIRED"
+        rolled = base - 1_000_000_000
+        assert (await session.request("invoke", clock(rolled, 111)))["ok"]
+        assert (await session.request("invoke", clock(base, 1)))["error"]["code"] == "EXPIRED"
+        for counter in range(112, 130):
+            assert (await session.request("invoke", clock(rolled, counter)))["ok"]
+        reload = base + 1_000_000_000
+        for counter in range(1, 111):
+            assert (await session.request("invoke", clock(reload, counter)))["ok"]
+        assert (await session.request("invoke", clock(rolled, 111)))["error"]["code"] == "EXPIRED"
+        assert (await session.request("invoke", clock(base, 1)))["error"]["code"] == "EXPIRED"
+        assert (await session.request("invoke", clock(reload, 111)))["ok"]
+    finally:
+        await session.core.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_long_numeric_operation_id_uses_bounded_legacy_window(tmp_path, resources_template, backend):
+    session = make_session(tmp_path, resources_template, backend)
+    try:
+        create = dict(**session.envelope(), op_id="create", command="create_profile", args={})
+        assert (await session.request("invoke", create))["ok"]
+        long_id = "9" * 5000
+        assert host.Session.operation_order(long_id) is None
+        assert host.Session.operation_order("1-" + "9" * 5000) is None
+        req = dict(**session.envelope(), op_id=long_id, command="cache_size", args={})
+        response = await session.request("invoke", req)
+        assert response["ok"] and response["op_id"] == long_id
+        for counter in range(1, 100):
+            other = dict(**session.envelope(), op_id=f"1700000000000-{counter}",
+                         command="cache_size", args={})
+            assert (await session.request("invoke", other))["ok"]
+        assert (await session.request("invoke", req))["error"]["code"] == "EXPIRED"
+        assert len(session.retired) <= host.RETIRED_LIMIT
+    finally:
+        await session.core.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_attach_rotates_operation_generation_and_rejects_old_requests(
+    tmp_path, resources_template, backend, monkeypatch,
+):
+    session = make_session(tmp_path, resources_template, backend)
+    try:
+        session.marker.touch()
+        first = await session.attach("1:js-1")
+        assert first["op_generation"] == 1
+        assert first["client_epoch"] == "1:js-1"
+        old = dict(**first, op_id="1700000000000-1", command="cache_size", args={})
+        old_response = await session.request("invoke", old)
+        assert old_response["ok"]
+        # A reconnect within one JS module keeps its operation generation.
+        same = await session.attach("1:js-1")
+        assert same["op_generation"] == first["op_generation"]
+        assert await session.request("invoke", old) == old_response
+        await session.visibility(True)
+        assert session.envelope()["op_generation"] == first["op_generation"]
+        assert await session.request("invoke", old) == old_response
+        second = await session.attach("2:js-2")
+        assert second["op_generation"] == first["op_generation"] + 1
+        assert second["op_generation"] == 2
+        assert second["client_epoch"] == "2:js-2"
+        stale = await session.request("invoke", old)
+        assert stale["error"]["code"] == "STALE_OPERATION"
+        fresh = dict(**second, op_id="1000000000000-1", command="cache_size", args={})
+        assert (await session.request("invoke", fresh))["ok"]
+        assert len(session.retired) == 0
+        clock_state = session.retired_order["clock"]
+        assert clock_state["version"] == second["profile_version"]
+        assert clock_state["closed"] is None
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def delayed(_channel, command, _args):
+            started.set()
+            await release.wait()
+            return {"command": command}
+
+        monkeypatch.setattr(session, "execute", delayed)
+        normal = dict(**session.envelope(), op_id="1700000000000-2", command="cache_size", args={})
+        pending = asyncio.create_task(session.request("invoke", normal))
+        await asyncio.wait_for(started.wait(), 2)
+        prior_generation = normal["op_generation"]
+        prior_epoch = normal["client_epoch"]
+        await session.attach("3:js-3")
+        release.set()
+        stale_result = await asyncio.wait_for(pending, 2)
+        assert stale_result["error"]["code"] == "STALE_OPERATION"
+        assert stale_result["op_generation"] == prior_generation
+        assert stale_result["client_epoch"] == prior_epoch
+        assert (session.core.profile.version, prior_generation, normal["op_id"]) not in session.requests
+
+        started.clear()
+        release.clear()
+        archive = dict(**session.envelope(), op_id="1700000000000-3", command="commit_archive", args={})
+        committing = asyncio.create_task(session.request("invoke", archive))
+        await asyncio.wait_for(started.wait(), 2)
+        archive_generation = archive["op_generation"]
+        await session.attach("4:js-4")
+        release.set()
+        archive_result = await asyncio.wait_for(committing, 2)
+        assert archive_result["ok"] and archive_result["op_generation"] == archive_generation
+        assert (session.core.profile.version, archive_generation, archive["op_id"]) not in session.requests
+    finally:
+        await session.core.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_native_epoch_order_rejects_delayed_old_attach_without_changing_state(
+    tmp_path, resources_template, backend,
+):
+    session = make_session(tmp_path, resources_template, backend)
+    try:
+        newest = await session.attach("2:new-context")
+        assert newest["op_generation"] == 2 and newest["client_epoch"] == "2:new-context"
+        before_requests = dict(session.requests)
+        before_retired = dict(session.retired)
+        stale = await session.attach("1:old-context")
+        assert stale["error"]["code"] == "STALE_OPERATION"
+        assert session.envelope()["op_generation"] == 2
+        assert session.envelope()["client_epoch"] == "2:new-context"
+        assert session.requests == before_requests and session.retired == before_retired
+        delayed = await session.attach("3:delayed-context")
+        assert delayed["op_generation"] == 3
+        stale_old = await session.attach("2:new-context")
+        assert stale_old["error"]["code"] == "STALE_OPERATION"
+        assert session.envelope()["op_generation"] == 3
+        invalid = await session.attach("0:invalid")
+        assert invalid["error"]["code"] == "STALE_OPERATION"
+        assert session.envelope()["op_generation"] == 3
+        assert session.envelope()["client_epoch"] == "3:delayed-context"
     finally:
         await session.core.shutdown()
 

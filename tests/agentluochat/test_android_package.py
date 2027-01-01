@@ -36,9 +36,24 @@ def test_alignment_alone_is_enough_only_for_probe(tmp_path):
         check_apk(apk, main=True)
 
 
+@pytest.mark.parametrize("case", ["arm32", "unknown_arch", "magic_only", "short_header", "short_program_headers"])
+def test_probe_rejects_unsupported_or_truncated_elf(tmp_path, case):
+    library, message = {
+        "arm32": (_sample_library(40), "不支持的 ELF 架构"),
+        "unknown_arch": (_sample_library(999), "不支持的 ELF 架构"),
+        "magic_only": (_sample_library()[:6], "ELF 头被截断"),
+        "short_header": (_sample_library()[:40], "ELF 头被截断"),
+        "short_program_headers": (_sample_library()[:100], "程序头被截断"),
+    }[case]
+    apk = tmp_path / "invalid.apk"
+    apk.write_bytes(_archive({"lib/arm64-v8a/libexample.so": library}))
+    with pytest.raises(ValueError, match=message):
+        check_apk(apk)
+
+
 @pytest.mark.parametrize("case", [
     "ok", "no_bundle", "no_model", "no_host", "probe", "desktop", "key", "db", "x86",
-    "gradle_path", "nested_path",
+    "gradle_path", "nested_path", "arm32", "truncated",
 ])
 def test_offline_main_apk(tmp_path, case):
     files = {f"assets/public/live2d/{name}": b"sample" for name in (
@@ -74,6 +89,10 @@ def test_offline_main_apk(tmp_path, case):
         files["lib/arm64-v8a/libexample.so"] += b"\0C:/Users/build-account/.gradle/cache/propsConversions.h\0"
     elif case == "nested_path":
         app["lib.so"] = _sample_library() + b"d:\\USERS\\build-account\\source\\example.cpp\0"
+    elif case == "arm32":
+        files["lib/arm64-v8a/libexample.so"] = _sample_library(40)
+    elif case == "truncated":
+        files["lib/arm64-v8a/libexample.so"] = _sample_library()[:100]
     files["assets/chaquopy/app.imy"] = _archive(app)
     apk = tmp_path / "main.apk"
     apk.write_bytes(_archive(files))
@@ -83,6 +102,15 @@ def test_offline_main_apk(tmp_path, case):
         with pytest.raises(ValueError, match="用户目录") as error:
             check_apk(apk, main=True)
         assert "build-account" not in str(error.value)
+    elif case == "x86":
+        with pytest.raises(ValueError, match="仅支持 ARM64"):
+            check_apk(apk, main=True)
+    elif case == "arm32":
+        with pytest.raises(ValueError, match="不支持的 ELF 架构"):
+            check_apk(apk, main=True)
+    elif case == "truncated":
+        with pytest.raises(ValueError, match="程序头被截断"):
+            check_apk(apk, main=True)
     else:
         with pytest.raises(ValueError):
             check_apk(apk, main=True)

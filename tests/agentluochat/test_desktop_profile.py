@@ -581,6 +581,40 @@ def test_moments_marks_only_the_painted_unread_batch(window_factory, qt_app) -> 
     assert not any(call["kwargs"].get("include_inbox") for call in engine.pending("moments_list"))
 
 
+def test_moments_unread_batch_keeps_visible_body_for_empty_or_blank_rows(window_factory, qt_app) -> None:
+    window, engine = window_factory(dui.make_boot([], profile_version="A"))
+    engine.calls.clear()
+    window.open_moments()
+    dialog = window.moments_dialog
+    entries = [
+        {"key": "comment:normal", "source_type": "comment",
+         "content": "正常回复\n第二行\n第三行\n第四行\n第五行"},
+        {"key": "post:blank-middle", "source_type": "post", "content": "  \t\n   "},
+        {"key": "comment:ref", "source_type": "comment", "content": "带引用的回复\n补充一行\n再一行",
+         "post_content": "原帖内容", "parent_content": "原评论"},
+        {"key": "post:empty-last", "source_type": "post", "content": ""},
+    ]
+    page = {
+        "posts": [{"id": "p", "content": "今天晴天", "created_at": "2026-12-21T10:00:00"}],
+        "unread": len(entries),
+        "inbox": entries,
+    }
+    engine.respond(engine.take("moments_list"), value=page)
+    dui._pump(qt_app)
+    text = dialog.inbox.toPlainText()
+    assert "正常回复" in text and "带引用的回复" in text
+    assert text.count("（无正文）") == 2
+    assert not engine.pending("mark_read")
+    bar = dialog.inbox.verticalScrollBar()
+    for offset in range(bar.maximum(), -1, -1):
+        bar.setValue(offset)
+        qt_app.processEvents()
+    dui._pump(qt_app)
+    assert len(engine.pending("mark_read")) == 1
+    mark = engine.take("mark_read")
+    assert mark["kwargs"] == {"seen_ids": [entry["key"] for entry in entries]}
+
+
 def test_moments_scroll_jump_and_post_paging_do_not_skip_unseen_replies(window_factory, qt_app) -> None:
     window, engine = window_factory(dui.make_boot([], profile_version="A"))
     engine.calls.clear()
